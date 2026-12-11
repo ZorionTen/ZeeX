@@ -20,6 +20,25 @@ in this repository (the hidden game window, the empty `--set`, the deleted polic
 
 Rule #1, before anything else: **nothing from the game is ever committed** — no assets, no executable bytes, no disassembly, no shader dumps, no screenshots (`docs/asset-policy.md:3-15`). The repository is text-only, enforced statically by `cargo xtask policy` and at run time by `victory_core::ensure_outside_repo`.
 
+## Commits and pushes
+
+**A commit is a change, not a keystroke.** One commit per thing that a reader
+would want to review or revert on its own: a fix, a measured gain, a tool, a doc
+that changes how the work is done. Line-by-line commits, "typo", "one more line"
+and "as above" are noise — fold them into the change they belong to, or leave the
+edit uncommitted until the change is finished. A trivial commit is right only
+when it stands alone: a hotfix to a shipped build, a correction to a published
+number, something that must be revertible by itself.
+
+`origin` is public, and every push is a notification to anyone watching. **Push
+in batches**, when one of these is true:
+
+- the batch contains a **tested fix** or a measured improvement;
+- a release is cut from it (a release needs its commit on `main`);
+- about **ten commits** have piled up, or a day has passed since the last push.
+
+A local commit that is not pushed yet is not late; it is queued.
+
 ## Issues and pull requests
 
 These rules are for contributors' agents. The maintainer's own workflow is theirs. One person reviews every pull request, so **the best result is often a test report on an existing pull request, or nothing posted at all**.
