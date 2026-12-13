@@ -3,10 +3,10 @@
 //!
 //! A committed texture is an allocation of the graphics kernel's on
 //! Microsoft's runtime, and the title places textures by the thousand a
-//! second while it streams: a capture of a drive had 171,774 of them in
-//! 150 s at 0.31 ms each on the title's render thread, 72% of the time of
-//! its long frames. A texture placed in a heap that
-//! is there already asks the kernel for nothing.
+//! second while it streams: in one capture of a drive these allocations
+//! took most of the title's render-thread time and the bulk of its long
+//! frames (that build's measurement, not a standing figure). A texture
+//! placed in a heap that is there already asks the kernel for nothing.
 //!
 //! The heaps and their pieces are D3D12 Memory Allocator's (`d3d12ma/`,
 //! built by `build.rs`), behind the functions here: heaps of [`BLOCK`]
@@ -81,10 +81,11 @@ unsafe extern "C" {
 pub(crate) const BLOCK: u64 = 64 << 20;
 /// The size of a heap on a smaller card. A heap goes back only when it is
 /// empty, and the title's streamed textures come and go in pieces of a few
-/// megabytes: on a 6 GB card in a drive, 20 heaps of 64 MB held 506 MB of
-/// textures and 773 MB of free space, with the card past its budget by
-/// 820 MB. Half the size leaves half as much stranded in a heap with one
-/// texture left, and lets a heap empty twice as soon.
+/// megabytes: in one drive on a 6 GB card, the 64 MB heaps held more free
+/// space than textures, with the card past its budget (that build's
+/// measurement, not a standing figure). Half the size leaves half as much
+/// stranded in a heap with one texture left, and lets a heap empty twice
+/// as soon.
 pub(crate) const SMALL_CARD_BLOCK: u64 = 32 << 20;
 /// Cards under this have heaps of [`SMALL_CARD_BLOCK`].
 const SMALL_CARD: u64 = 10 << 30;
@@ -148,6 +149,18 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         .as_ref()
 }
 
+/// Counts a placement `how` says went past the card budget's target (`1`: a
+/// heap made all the same for a texture the title shows) or took a heap of
+/// its own (`2`: one larger than a heap; `d3d12ma/shim.cpp`'s `allocate`).
+/// The bit above them is the placement on 4 KiB.
+fn count_placement(how: u32) {
+    match how & 3 {
+        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
+        2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
+        _ => {}
+    }
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
@@ -188,11 +201,7 @@ pub(crate) fn texture(
         });
         return None;
     }
-    match how & 3 {
-        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
-        2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
-        _ => {}
-    }
+    count_placement(how);
     crate::cardmem::add(crate::cardmem::PLACED, 1);
     if how & 4 != 0 {
         crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
@@ -403,11 +412,7 @@ fn piece_for(
         desc.Alignment = 0;
         return None;
     };
-    match how & 3 {
-        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
-        2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
-        _ => {}
-    }
+    count_placement(how);
     crate::cardmem::add(crate::cardmem::PLACED, 1);
     crate::made::at("title texture placed in a heap", size);
     Some(Piece { piece, heap, offset })
@@ -432,11 +437,13 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
+    let (mut count, mut pooled, mut all) = (0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
         larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
-        larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
+        // The second figure (`taken`, the bytes in pieces) is [`bytes`]'s:
+        // the shim fills both, so it gets a scratch one here.
+        larp_d3d12ma_bytes(allocator.0, &mut all, &mut 0u64);
     }
     Some([count, pooled, all])
 }

@@ -60,22 +60,12 @@ fn open_shader_replacements() -> Result<()> {
     larp_gpu::shader_replace::open(built).map_err(anyhow::Error::msg)
 }
 
-/// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
-/// bundles it with its default features), whose per-thread heaps keep the
-/// translation workers and the recording threads from queueing on the
-/// system heap's locks. It replaces no `malloc`: only what goes through
-/// Rust's global allocator comes from mimalloc (ours, and the blocks
-/// `XMemAllocDefault` takes with `std::alloc::alloc`), while the title's
-/// CRT `malloc`, `XMemVirtualAlloc`, the graphics runtime and the driver
-/// keep the system's heaps and `VirtualAlloc`, and no block is freed by an
-/// allocator other than its own. Its memory comes from `VirtualAlloc` with
-/// no fixed address, only a hint from 2 TiB up that falls back to an
-/// address the OS picks when that range is taken, so its blocks normally
-/// lie above 2^40 as the system heap's do: the same exposure, not a
-/// guarantee. Freed pages are scheduled for decommit once
-/// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
-/// is checked while the allocator runs or collects, so idle time alone
-/// does not promise the memory back.
+/// The process's allocator for what goes through Rust's global allocator
+/// (ours, and the blocks `XMemAllocDefault` takes with `std::alloc::alloc`):
+/// a mimalloc instance, whose per-thread heaps keep the translation workers
+/// and the recording threads from queueing on the system heap's locks. It
+/// replaces no `malloc` of the title's or of the runtime's, and no block is
+/// freed by an allocator other than its own.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -823,11 +813,10 @@ fn show_config() -> Result<()> {
     Ok(())
 }
 
-/// The pipeline folder `larp run` uses and what chose it
-/// (`larp_core::config::pipelines_override`: the environment's, then the
-/// title's settings file `settings`, else the cache's `pipelines`). A
-/// folder `larp run` cannot make or finds inside the source tree is said
-/// there, and the cache's is used.
+/// The pipeline folder `larp run` uses and what chose it; the rules are
+/// `larp_core::config::pipelines_override`'s. A folder `larp run` cannot
+/// make or finds inside the source tree is said there, and the cache's is
+/// used.
 fn pipelines_shown(
     cache_dir: &std::path::Path,
     env: Option<&std::ffi::OsStr>,

@@ -1,6 +1,6 @@
 //! A DXIL vertex, pixel, compute or mesh shader under construction: the module,
 //! the `dx.op` declarations it calls, its signatures and bound resources,
-//! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
+//! and the metadata and container that wrap it up (SM 6.6).
 
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
@@ -212,7 +212,7 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// for by the quad mask variant of a pixel program
 /// (`super::translate_quad_masked`) and by the pixel stage a pipeline
 /// without one gets in its variant (`super::quad_mask_ps`).
-/// (`sites::USER_RTAS` takes 0x105 to 0x108.)
+/// (`super::sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
 /// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
 /// every other user-data read of a graphics stage adds it to its row

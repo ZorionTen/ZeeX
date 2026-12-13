@@ -599,6 +599,13 @@ fn total_ram_gib() -> Option<u64> {
     None
 }
 
+/// Physical-RAM worker tiers, low to high: the first `gb <= bound` wins.
+const RAM_TIERS: [(u64, usize); 4] = [(16, 4), (24, 6), (32, 12), (64, 16)];
+/// The tier above every bound of [`RAM_TIERS`].
+const RAM_TIERS_TOP: usize = 24;
+/// The tier for a card whose RAM is unknown.
+const RAM_TIERS_UNKNOWN: usize = 8;
+
 /// Physical-RAM worker tiers matching `larp_gpu::pipeline::make::memory_cap`.
 ///
 /// Unset `LARP_DSTORAGE_WORKERS` shares system RAM with concurrent host
@@ -613,14 +620,13 @@ fn total_ram_gib() -> Option<u64> {
 /// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
 /// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
-    match ram_gib {
-        Some(gb) if gb <= 16 => 4,
-        Some(gb) if gb <= 24 => 6,
-        Some(gb) if gb <= 32 => 12,
-        Some(gb) if gb <= 64 => 16,
-        Some(_) => 24,
-        None => 8,
-    }
+    let Some(gb) = ram_gib else {
+        return RAM_TIERS_UNKNOWN;
+    };
+    RAM_TIERS
+        .iter()
+        .find(|&&(bound, _)| gb <= bound)
+        .map_or(RAM_TIERS_TOP, |&(_, workers)| workers)
 }
 
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {

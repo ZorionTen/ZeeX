@@ -516,7 +516,9 @@ pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
     }
 }
 
-fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+/// Whether `a` and `b` are the same description in the fields a placement
+/// goes by.
+fn desc_matches(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
     (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format, a.SampleDesc.Count, a.SampleDesc.Quality, a.Flags)
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
@@ -560,7 +562,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         COUNT[LATE].fetch_add(1, Relaxed);
         return None;
     };
-    if !same(&place.desc, desc) {
+    if !desc_matches(&place.desc, desc) {
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
@@ -574,15 +576,24 @@ enum Why {
     Room,
 }
 
+/// The heaps of a host whose heaps hold one kind: which of them a resource
+/// goes in ([`kind`]), and so its place in `lay_out`'s flags, `placed` and
+/// `ends` arrays.
+const HEAP_TARGETS: usize = 0;
+/// See [`HEAP_TARGETS`].
+const HEAP_TEXTURES: usize = 1;
+/// See [`HEAP_TARGETS`].
+const HEAP_BUFFERS: usize = 2;
+
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
 /// kind: targets, other textures, buffers.
 fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        2
+        HEAP_BUFFERS
     } else if (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 != 0 {
-        0
+        HEAP_TARGETS
     } else {
-        1
+        HEAP_TEXTURES
     }
 }
 
@@ -696,7 +707,11 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
-        [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
+        let mut flags = [D3D12_HEAP_FLAG_NONE; 3];
+        flags[HEAP_TARGETS] = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
+        flags[HEAP_TEXTURES] = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+        flags[HEAP_BUFFERS] = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        flags
     };
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;

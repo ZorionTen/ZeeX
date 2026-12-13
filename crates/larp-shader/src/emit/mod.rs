@@ -720,15 +720,28 @@ enum NoLiveQuads {
     Named(Vec<u64>),
 }
 
+/// Whether `word` names every program for `LARP_NO_LIVE_QUADS` (`all` or an on word,
+/// [`larp_core::switch::on_off`]), none (`none` or an off word), or neither; case and
+/// spaces aside.
+fn classify(word: &str) -> Option<bool> {
+    if word.trim().eq_ignore_ascii_case("all") {
+        Some(true)
+    } else if word.trim().eq_ignore_ascii_case("none") {
+        Some(false)
+    } else {
+        larp_core::switch::on_off(word)
+    }
+}
+
 /// Whether `word` names every program for `LARP_NO_LIVE_QUADS`: `all` or an on word
 /// ([`larp_core::switch::on_off`]), case and spaces aside.
 fn names_all(word: &str) -> bool {
-    word.trim().eq_ignore_ascii_case("all") || larp_core::switch::on_off(word) == Some(true)
+    classify(word) == Some(true)
 }
 
 /// Whether `word` names no program for `LARP_NO_LIVE_QUADS`: `none` or an off word.
 fn names_none(word: &str) -> bool {
-    word.trim().eq_ignore_ascii_case("none") || larp_core::switch::on_off(word) == Some(false)
+    classify(word) == Some(false)
 }
 
 #[cfg(test)]
@@ -1027,12 +1040,9 @@ fn emit_forms(
     let chosen = forms(c, hash, native, p, st, io, res);
     // A group of one console wave runs as the console runs it, with two console lanes to a host
     // thread ([`lane_pairs`]), when the form chosen kept group barriers in a loop each lane
-    // leaves on its own ([`LOOP_BARRIER_FORMS`]). The group is then one host wave, and no
-    // barrier waits for another wave; on a host of 32-lane waves, a program whose lane pairs
-    // are refused is refused ([`paired_or_refused`]). A form that was tried and dropped does
-    // not count.
-    // CS_Tiling_Generate_Opaque (2cc4c197ee29e291) has such a form, and the form it keeps has
-    // no such loop.
+    // leaves on its own ([`LOOP_BARRIER_FORMS`], whose doc says which forms count). The group is
+    // then one host wave, and no barrier waits for another wave; on a host of 32-lane waves, a
+    // program whose lane pairs are refused is refused ([`paired_or_refused`]).
     let kept = matches!(&chosen, Ok(shader)
         if LOOP_BARRIER_FORMS.with_borrow(|forms| forms[mark..].contains(&shader.dxil)));
     let paired = (kept && one_console_wave(native)).then(|| lane_pairs(c, hash, native, p));
@@ -1106,6 +1116,9 @@ thread_local! {
     /// The DXIL of each form that [`emit_program`] lowered on this thread with group barriers
     /// kept in a loop each lane leaves on its own ([`lower::take_loop_barriers`]). [`emit_forms`]
     /// looks for the form it chose here.
+    ///
+    /// A form that was tried and dropped does not count. CS_Tiling_Generate_Opaque
+    /// (2cc4c197ee29e291) has such a form, and the form it keeps has no such loop.
     static LOOP_BARRIER_FORMS: std::cell::RefCell<Vec<Vec<u8>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
