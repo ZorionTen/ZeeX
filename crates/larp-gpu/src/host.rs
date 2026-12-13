@@ -1576,8 +1576,7 @@ struct Gone {
     refs: AtomicU32,
     what: &'static str,
     shape: String,
-    /// The object, as [`LET_GO`] has it.
-    #[cfg(feature = "diagnostics")]
+    /// The object, as [`LET_GO`] and `crate::shows` have it.
     object: usize,
 }
 
@@ -1607,7 +1606,6 @@ impl Gone {
             refs: AtomicU32::new(1),
             what,
             shape,
-            #[cfg(feature = "diagnostics")]
             object: object.as_raw() as usize,
         }));
         // SAFETY: a COM object of ours, its first field its method table;
@@ -1651,7 +1649,6 @@ impl Gone {
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `attach`.
             let gone = unsafe { Box::from_raw(this.cast::<Gone>()) };
-            #[cfg(feature = "diagnostics")]
             if gone.what == crate::shows::WHAT {
                 crate::shows::gone(gone.object, &gone.shape);
                 return left;
@@ -1671,12 +1668,10 @@ impl Gone {
 }
 
 /// The key of `crate::shows`'s [`Gone`] in an object's private data.
-#[cfg(feature = "diagnostics")]
 const SHOWN_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f16);
 
 /// Diagnostics (`crate::shows`): `object`, written into a descriptor for
 /// the first time, tells that record its end, with `shape`.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn watch_shown(object: &ID3D12Resource, shape: String) {
     Gone::attach_as(object, &SHOWN_KEY, crate::shows::WHAT, shape);
 }
@@ -4250,7 +4245,7 @@ fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
-        tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
+        tracing::info!(build = build_name(), "ZeeX: engine build {}", build_name());
         let native = !on_wine();
         // Under Wine, vkd3d-proton's dxil-spirv reads the translated code: one
         // return block, as DXC writes it (a loop with a returning exit plus
@@ -17197,6 +17192,7 @@ impl Meter {
         crate::passrec::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::line(frames);
+        crate::descriptor::host::wrote_line();
         #[cfg(feature = "diagnostics")]
         crate::descriptor::stage::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -17254,7 +17250,6 @@ impl Meter {
             crate::mips::line(frames);
             crate::slotfree::line(frames);
             crate::texevents::view_age_line();
-            #[cfg(feature = "diagnostics")]
             crate::shows::line();
             #[cfg(feature = "diagnostics")]
             crate::tableslots::line(frames);
@@ -17442,27 +17437,57 @@ impl Meter {
             buffer.truncate(n.max(0) as usize);
             self.caption = Some(buffer);
         }
-        let Some(caption) = &self.caption else { return };
-        let text = format!(" | LarpCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        if self.caption.is_none() {
+            return;
+        }
+        // The title names its own window "Americas"; the product's name goes
+        // there instead, then the numbers. Read above only so the update waits
+        // for a caption to exist at all.
+        let mut text: Vec<u16> =
+            format!("ZeeX {} | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name())
+                .encode_utf16()
+                .collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
         // presenting never waits; it takes the newest text when free.
-        static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
+        static LATEST: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
         static SETTER: std::sync::Once = std::sync::Once::new();
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
+        *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
         SETTER.call_once(|| {
             let _ = std::thread::Builder::new()
                 .name("larp-caption".into())
                 .spawn(|| {
+                    let mut said = false;
                     loop {
-                        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        let next = LATEST.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         match next {
-                            // SAFETY: a window handle and a NUL-terminated text.
-                            Some((hwnd, text)) => unsafe {
-                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
-                            },
+                            Some((hwnd, text)) => {
+                                // The title writes its own caption; a once-a-second write lost
+                                // that race, so the line is re-applied while the window says
+                                // something else. Reading first keeps the common case free.
+                                let mut buffer = vec![0u16; 512];
+                                // SAFETY: a window handle and a buffer of that length.
+                                let n = unsafe {
+                                    InternalGetWindowText(HWND(hwnd as *mut _), &mut buffer)
+                                };
+                                let current = &buffer[..n.max(0) as usize];
+                                let wanted = &text[..text.len().saturating_sub(1)];
+                                if current != wanted {
+                                    // SAFETY: a window handle and a NUL-terminated text.
+                                    let ok = unsafe {
+                                        SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()))
+                                    };
+                                    if !said {
+                                        said = true;
+                                        tracing::info!(
+                                            ok = ok.is_ok(),
+                                            "window caption: the frame line is set"
+                                        );
+                                    }
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                            }
                             None => std::thread::sleep(std::time::Duration::from_millis(100)),
                         }
                     }

@@ -17,7 +17,10 @@
 //! - No vehicle camera auto-center (`controls.ini` `vehicle_auto_center = 0`,
 //!   or `LARP_VEHICLE_AUTO_CENTER=0`): the call to the follow camera's
 //!   auto-center update is hooked; while the player is in a vehicle the
-//!   camera is held where the player left it, its springs at rest.
+//!   camera is held where the player left it, its springs at rest. In `auto`
+//!   (`vehicle_auto_center = auto`) the camera is held from the last mouse
+//!   motion for `LARP_AUTO_CENTER_DELAY_MS` (1.5 s by default, `0` = the
+//!   title's own centring) and then follows the title's centring again.
 //!
 //! Ported (reduced) from Darner (`crates/darner-hle/src/mousehook.rs`,
 //! GPL-3.0, TrustNo1; the same upstream as `crate::mousehook`): the seat read from the
@@ -57,9 +60,12 @@ const CAM_DOMINANT_DIRECTOR: usize = 0x098c_14e8;
 /// `camBaseDirector::m_RenderState` (`0=rendering, 1=in, 2=out, 3=not rendering`; `0x1401a1f1c`, `0x1420096c3`).
 const CAM_DIR_RENDER_STATE_OFF: u64 = 0x258;
 const CAM_DIR_PAUSED_OFF: u64 = 0x25e;
-/// In `auto` mode, hold the vehicle camera free for 1.5 s after mouse motion,
-/// then let the title smoothly auto-center behind the vehicle.
-const AUTO_CENTER_IDLE_DELAY_US: u64 = 1_500_000;
+/// In `auto` mode, hold the vehicle camera free for this long after mouse
+/// motion, then let the title smoothly auto-center behind the vehicle:
+/// `LARP_AUTO_CENTER_DELAY_MS`, 1.5 s by default (ported from Darner's
+/// `DARNER_AUTO_CENTER_DELAY_MS`). `0` keeps the title's own centring: `auto`
+/// then behaves as `on` does.
+static AUTO_CENTER_IDLE_DELAY_MS: LazyLock<u32> = LazyLock::new(env_auto_center_delay_ms);
 
 const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
@@ -104,7 +110,8 @@ fn now_us() -> u64 {
     START.elapsed().as_micros() as u64 + 1
 }
 
-/// Records live mouse motion for `vehicle_auto_center = auto` (1.5 s hold).
+/// Records live mouse motion for `vehicle_auto_center = auto`
+/// (`LARP_AUTO_CENTER_DELAY_MS` hold).
 pub fn note_mouse_motion() {
     if AC_HOOKED.load(Ordering::Relaxed)
         && AUTO_CENTER_MODE.load(Ordering::Relaxed) == AutoCenterMode::Auto as u8
@@ -118,19 +125,49 @@ pub fn auto_center_hook_active() -> bool {
     AC_HOOKED.load(Ordering::Relaxed)
 }
 
-fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u64) -> bool {
+fn should_bypass_auto_center_at(
+    mode: AutoCenterMode,
+    delay_ms: u32,
+    last_move_us: u64,
+    now: u64,
+) -> bool {
     match mode {
         AutoCenterMode::Off => true,
         AutoCenterMode::On => false,
+        // `0` is the title's own centring: no hold, as in `on`.
         AutoCenterMode::Auto => {
-            last_move_us != 0 && now.saturating_sub(last_move_us) < AUTO_CENTER_IDLE_DELAY_US
+            delay_ms > 0
+                && last_move_us != 0
+                && now.saturating_sub(last_move_us) < u64::from(delay_ms) * 1_000
         }
     }
 }
 
 fn should_bypass_auto_center() -> bool {
     let mode = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed));
-    should_bypass_auto_center_at(mode, LAST_MOUSE_MOVE_US.load(Ordering::Relaxed), now_us())
+    should_bypass_auto_center_at(
+        mode,
+        *AUTO_CENTER_IDLE_DELAY_MS,
+        LAST_MOUSE_MOVE_US.load(Ordering::Relaxed),
+        now_us(),
+    )
+}
+
+/// The delay `LARP_AUTO_CENTER_DELAY_MS` names: 1.5 s when the value is
+/// missing or not a number, `0` (no hold: the title centres at once) kept,
+/// and anything past 10 s clamped to it.
+fn parse_delay(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(1_500)
+        .min(10_000)
+}
+
+fn env_auto_center_delay_ms() -> u32 {
+    let value = std::env::var("LARP_AUTO_CENTER_DELAY_MS")
+        .or_else(|_| std::env::var("DARNER_AUTO_CENTER_DELAY_MS"))
+        .ok();
+    parse_delay(value.as_deref())
 }
 
 /// Updates the live vehicle camera auto-center mode (used by `F10 -> Controls`).
@@ -257,7 +294,9 @@ unsafe fn install_auto_center(base: usize, mode: AutoCenterMode) {
             AC_HOOKED.store(true, Ordering::Release);
             tracing::info!(
                 mode = mode.as_str(),
-                "vehicle controls: camera auto-center hook installed (F8 cycles auto/off/on)"
+                delay_ms = *AUTO_CENTER_IDLE_DELAY_MS,
+                "vehicle controls: camera auto-center hook installed (F8 cycles auto/off/on; \
+                 auto holds for LARP_AUTO_CENTER_DELAY_MS after the last mouse motion, 0 = the title's own)"
             );
         }
         Err(e) => {
@@ -800,27 +839,90 @@ mod tests {
     }
 
     #[test]
-    fn auto_center_mode_delays_for_1_5s_and_cycles() {
-        assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200));
-        assert!(should_bypass_auto_center_at(AutoCenterMode::Off, 0, 10_000_000));
-        // Auto mode: no mouse motion yet -> allow centering.
-        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 0, 500_000));
-        // Within 1.5 s of mouse motion -> hold camera free.
+    fn auto_center_mode_delays_and_cycles() {
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 2_000, 100, 200));
         assert!(should_bypass_auto_center_at(
-            AutoCenterMode::Auto,
-            1_000_000,
-            2_499_999
+            AutoCenterMode::Off,
+            2_000,
+            0,
+            10_000_000
         ));
-        // At/after 1.5 s idle -> smoothly auto-center.
+        // Auto mode: no mouse motion yet -> allow centering.
         assert!(!should_bypass_auto_center_at(
             AutoCenterMode::Auto,
+            2_000,
+            0,
+            500_000
+        ));
+        // Within the delay of mouse motion -> hold camera free.
+        assert!(should_bypass_auto_center_at(
+            AutoCenterMode::Auto,
+            2_000,
             1_000_000,
-            2_500_000
+            2_999_999
+        ));
+        // At/after the delay idle -> smoothly auto-center.
+        assert!(!should_bypass_auto_center_at(
+            AutoCenterMode::Auto,
+            2_000,
+            1_000_000,
+            3_000_000
         ));
         AUTO_CENTER_MODE.store(AutoCenterMode::On as u8, Ordering::SeqCst);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Auto);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Off);
         assert_eq!(cycle_auto_center(), AutoCenterMode::On);
+    }
+
+    /// `LARP_AUTO_CENTER_DELAY_MS` (Darner's name too): 1.5 s by default, `0`
+    /// left as the title's own centring, junk read as the default, past 10 s
+    /// clamped, and the hold measured from the last motion.
+    #[test]
+    fn the_auto_center_delay_is_the_variable_or_1500_ms() {
+        assert_eq!(parse_delay(None), 1_500, "unset");
+        assert_eq!(parse_delay(Some("")), 1_500, "empty");
+        assert_eq!(parse_delay(Some(" nope ")), 1_500, "not a number");
+        assert_eq!(parse_delay(Some("0")), 0, "the title's own centring");
+        assert_eq!(parse_delay(Some("750")), 750);
+        assert_eq!(parse_delay(Some(" 3500 ")), 3_500, "cmd keeps the spaces");
+        assert_eq!(parse_delay(Some("60000")), 10_000, "clamped");
+        // `0` holds for nothing, whatever the clock and whatever was seen: the
+        // title centres as it does with the switch off (Darner's `hold_for`).
+        for (last, now) in [(0, 0), (1_000_000, 1_000_000), (1_000_000, 1_001_000)] {
+            assert!(
+                !should_bypass_auto_center_at(AutoCenterMode::Auto, 0, last, now),
+                "{last} -> {now}"
+            );
+        }
+        // A delay that is on holds inside it only, and never without a look.
+        assert!(should_bypass_auto_center_at(
+            AutoCenterMode::Auto,
+            2_000,
+            1_000_000,
+            1_001_000
+        ));
+        assert!(should_bypass_auto_center_at(
+            AutoCenterMode::Auto,
+            2_000,
+            1_000_000,
+            2_999_999
+        ));
+        assert!(!should_bypass_auto_center_at(
+            AutoCenterMode::Auto,
+            2_000,
+            1_000_000,
+            3_000_000
+        ));
+        assert!(!should_bypass_auto_center_at(
+            AutoCenterMode::Auto,
+            2_000,
+            1_000_000,
+            9_000_000
+        ));
+        assert!(
+            !should_bypass_auto_center_at(AutoCenterMode::Auto, 2_000, 0, 500_000),
+            "no look seen: the title centres"
+        );
     }
 
     #[test]

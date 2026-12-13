@@ -14,12 +14,42 @@
 //! written again, and said again when a stage's list of slots names it
 //! ([`listed`]): that stage's program reads the destroyed object.
 //!
-//! In a build without diagnostics the functions are empty.
+//! The record runs in a build with the `diagnostics` feature, and otherwise
+//! only when `LARP_SHOWS` says so ([`on`]): off, every entry returns at once,
+//! the descriptor-write path costing a load and a return, and nothing of the
+//! record is made.
+
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource};
 
-#[cfg(feature = "diagnostics")]
 pub(crate) use on::{WHAT, gone, heap, line, listed, stale_any};
+
+/// Whether the record runs: always in a build with the `diagnostics`
+/// feature, and otherwise what `LARP_SHOWS` says ([`word`]), read once per
+/// run. Off, each entry of this module returns immediately: no allocation,
+/// no record, no line.
+#[inline]
+pub(crate) fn on() -> bool {
+    if cfg!(feature = "diagnostics") {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| word(std::env::var_os("LARP_SHOWS").as_deref()))
+}
+
+/// Whether a value of `LARP_SHOWS` turns the record on: `1`, `on`, `true` or
+/// `yes`, in any case, with the space cmd keeps about it trimmed (`set
+/// LARP_SHOWS=1 && ...` stores `"1 "`). No value, and any other value, is
+/// off.
+fn word(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
 
 #[cfg(all(test, feature = "diagnostics"))]
 pub(crate) use on::shown_object;
@@ -28,13 +58,12 @@ pub(crate) use on::shown_object;
 /// of no host object (a null view, a constant view, a structure's).
 #[inline]
 pub(crate) fn wrote(at: D3D12_CPU_DESCRIPTOR_HANDLE, object: Option<&ID3D12Resource>, by: &'static str) {
-    #[cfg(feature = "diagnostics")]
+    if !on() {
+        return;
+    }
     on::wrote(at.ptr, object, by);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (at, object, by);
 }
 
-#[cfg(feature = "diagnostics")]
 mod on {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -109,6 +138,9 @@ mod on {
     /// The heap starts null: what the record has of handles in its range
     /// (a heap made before in the same memory) is dropped.
     pub(crate) fn heap(cpu: usize, step: u32, ends: [u32; 3]) {
+        if !super::on() {
+            return;
+        }
         let mut guard = record();
         let r = guard.get_or_insert_with(Default::default);
         let range = cpu..cpu + step as usize * ends[2] as usize;
@@ -151,6 +183,7 @@ mod on {
         record().as_ref()?.shown.get(&at).map(|s| s.object)
     }
 
+    /// [`super::wrote`]'s work, which has said the record is on.
     pub(super) fn wrote(at: usize, object: Option<&ID3D12Resource>, by: &'static str) {
         let frame = crate::frame::current();
         let raw = object.map_or(0, |o| o.as_raw() as usize);
@@ -201,6 +234,9 @@ mod on {
     /// host's destruction of the object, on whatever thread let go of its
     /// last reference: nothing of the layer's is locked here but the record.
     pub(crate) fn gone(object: usize, shape: &str) {
+        if !super::on() {
+            return;
+        }
         let frame = crate::frame::current();
         let mut said = Vec::new();
         {
@@ -237,6 +273,9 @@ mod on {
 
     /// Whether any descriptor shows a destroyed object now.
     pub(crate) fn stale_any() -> bool {
+        if !super::on() {
+            return false;
+        }
         STALE.load(Relaxed) != 0
     }
 
@@ -291,6 +330,9 @@ mod on {
     /// The report's line: the counts since the start and the stale
     /// descriptors now, by where they are and what wrote them.
     pub(crate) fn line() {
+        if !super::on() {
+            return;
+        }
         let n: [u64; 4] = std::array::from_fn(|i| N[i].load(Relaxed));
         if n[N_OBJECTS] == 0 {
             return;
@@ -316,5 +358,38 @@ mod on {
             n[N_LISTED],
             if kinds.is_empty() { "none".to_owned() } else { kinds.join(", ") }
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::word;
+
+    fn on_for(value: &str) -> bool {
+        word(Some(OsStr::new(value)))
+    }
+
+    #[test]
+    fn larp_shows_is_off_unset_and_on_for_the_four_words() {
+        assert!(!word(None), "unset");
+        for value in ["1", "on", "yes", "true", "ON", "Yes", "TRUE", " 1 ", "1\r", "  on"] {
+            assert!(on_for(value), "{value:?} should be on");
+        }
+    }
+
+    #[test]
+    fn larp_shows_is_off_for_every_other_value() {
+        for value in ["", " ", "2", "00", "0", "off", "false", "no", "offline", "shows", "\"1\""] {
+            assert!(!on_for(value), "{value:?} should be off");
+        }
+    }
+
+    #[test]
+    fn a_diagnostics_build_has_the_record_on_without_the_switch() {
+        if cfg!(feature = "diagnostics") {
+            assert!(super::on());
+        }
     }
 }

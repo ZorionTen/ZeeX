@@ -67,6 +67,8 @@ pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
         xmem::module(),
         xsystem::module(),
     ];
+    // The stream replacement table's boot log: was `LARP_REPLACE_STREAMS` seen?
+    dstorage::init_replacements();
     if title_memory {
         // First, not last: `registry::lookup` takes the first module that
         // serves the DLL and exports the name, and `kernel` serves the memory

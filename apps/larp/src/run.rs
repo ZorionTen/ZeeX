@@ -196,7 +196,44 @@ pub fn run(
                 );
             }
 
-            if let Some(b) = build {
+            // The launcher can serve its own icon movie in place of the title's
+            // (`LARP_REPLACE_STREAMS`): an atlas that carries a pad badge and the
+            // bound key on one tile, both devices in one picture. Redrawing it with
+            // the stand-in pad's keys would put a second set over it. Any file
+            // served for that stream counts, not only the launcher's.
+            let key_caps = styles.contains(&Style::KeyCaps);
+            let replaced = key_caps && build.is_some_and(|b| atlas_replaces(b));
+            if replaced {
+                println!("prompts        both devices: the replacement atlas carries them");
+            } else if let Some(b) = build {
+                if key_caps {
+                    // A replacement for the icon movie's archive at any other
+                    // offset is not the icon movie: either this build's
+                    // `prompt_icons_stream` is wrong or the entry is, and the key
+                    // caps are drawn over whatever the user served (or nothing).
+                    let (archive, offset) = b.prompt_icons_stream;
+                    let elsewhere = larp_hle::modules::dstorage::replaced_offsets(archive);
+                    if !elsewhere.is_empty() {
+                        let offsets = elsewhere.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                        eprintln!(
+                            "prompts        warning: LARP_REPLACE_STREAMS replaces offset(s) {offsets} of \
+                             {archive}, not the icon movie's {offset}: the replacement atlas will not be \
+                             used for prompts; the key caps are drawn instead"
+                        );
+                    }
+                }
+            }
+            // The replacement atlas already carries both devices: key caps
+            // are not redrawn over it, but another device (following the
+            // last one used, in `live`'s plan) still is.
+            let styles: Vec<Style> = if replaced {
+                styles.into_iter().filter(|&s| s != Style::KeyCaps).collect()
+            } else {
+                styles
+            };
+            if let Some(b) = build
+                && !styles.is_empty()
+            {
                 match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, styles, pick) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
@@ -854,6 +891,33 @@ mod loader_lock_tests {
     }
 }
 
+/// `LARP_NO_CONSOLE=1` (a launcher's start): the console window the detached
+/// start created is closed here, before any window of ours exists, so the
+/// player sees the game and not an empty black box for the whole load. A start
+/// from someone's cmd is left alone (the variable is not set there). Best
+/// effort: a process that has no console has nothing to free.
+pub fn free_console() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::FreeConsole;
+        // SAFETY: affects only this process's attachment to its console.
+        unsafe { FreeConsole() };
+    }
+}
+
+/// Whether `LARP_NO_CONSOLE` asks for the console to be freed (`1`; Darner's
+/// `DARNER_NO_CONSOLE` too, for a launcher written for it).
+pub fn console_free_requested() -> bool {
+    ["LARP_NO_CONSOLE", "DARNER_NO_CONSOLE"]
+        .iter()
+        .any(|name| console_free_said(std::env::var_os(name).as_deref()))
+}
+
+/// Whether a value of `LARP_NO_CONSOLE` turns it on.
+fn console_free_said(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(std::ffi::OsStr::to_str).is_some_and(|v| v.trim() == "1")
+}
+
 /// What `LARP_PROMPTS` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PromptsAsked {
@@ -890,6 +954,15 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
         Some("keys" | "keycaps" | "keyboard" | "kb") => PromptsAsked::Forced(Style::KeyCaps),
         _ => PromptsAsked::Auto,
     }
+}
+
+/// Whether the user serves a file in place of the title's own icon movie
+/// (`LARP_REPLACE_STREAMS`): an atlas that carries a pad badge and the bound
+/// key on one tile, both devices in one picture. The key caps are not drawn
+/// over it; any file served for that stream counts, whatever it holds.
+fn atlas_replaces(build: &larp_game::KnownBuild) -> bool {
+    let (archive, offset) = build.prompt_icons_stream;
+    larp_hle::modules::dstorage::replaces(archive, offset)
 }
 
 /// The prompt style `LARP_PROMPTS=auto` picks, once at start: key caps when
@@ -1302,5 +1375,23 @@ mod quiet_title_watchdog_tests {
             worker: Some(worker),
         });
         assert!(finished.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod console_tests {
+    use super::console_free_said;
+    use std::ffi::OsStr;
+
+    /// Only `1` frees the console; a start from cmd leaves it (Darner's rule).
+    #[test]
+    fn the_console_is_freed_only_when_one_asks_for_it() {
+        for on in ["1", "1 ", " 1", "1\r\n"] {
+            assert!(console_free_said(Some(OsStr::new(on))), "{on:?} frees it");
+        }
+        for off in ["0", "", " ", "true", "yes", "10"] {
+            assert!(!console_free_said(Some(OsStr::new(off))), "{off:?} leaves it");
+        }
+        assert!(!console_free_said(None), "unset");
     }
 }

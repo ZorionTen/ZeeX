@@ -1658,8 +1658,8 @@ fn table_constants(
     Some(Constants::At(buffer.to_owned(), offset))
 }
 
-/// Diagnostics: the hash of the program of `pipeline` translated as `t`.
-#[cfg(feature = "diagnostics")]
+/// Diagnostics: the hash of the program of `pipeline` translated as `t`
+/// (for `crate::shows`'s and `crate::constcheck`'s lines).
 fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
     crate::pipeline::host_pipeline(pipeline as This)
         .and_then(|p| p.stages.iter().find(|s| std::ptr::eq(s.translated(), t)))
@@ -5980,7 +5980,6 @@ impl State {
         }
         // Diagnostics: the lists' slots that show a destroyed object
         // (`crate::shows`).
-        #[cfg(feature = "diagnostics")]
         if crate::shows::stale_any() {
             for p in starts.iter() {
                 let list_words: &[u32] = match p.source {

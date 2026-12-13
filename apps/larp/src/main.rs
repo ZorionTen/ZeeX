@@ -348,6 +348,13 @@ fn main() -> Result<()> {
             safe_strict,
             title_args,
         } => {
+            // A launcher's start (`LARP_NO_CONSOLE=1`) has a console window of
+            // its own from the detached spawn: it goes now, before anything
+            // that can create a window of ours. A start from someone's cmd keeps
+            // its console (the variable is not set there).
+            if run::console_free_requested() {
+                run::free_console();
+            }
             // The log's first lines: which larp this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
             // Safe Mode first: its environment overrides must be in place

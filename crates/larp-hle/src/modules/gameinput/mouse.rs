@@ -174,7 +174,8 @@ pub enum AutoCenterMode {
     /// Stock title behavior: auto-center vehicle camera normally.
     #[default]
     On = 0,
-    /// Hold camera free for 1.5 s after mouse motion, then auto-center smoothly.
+    /// Hold camera free after mouse motion (`LARP_AUTO_CENTER_DELAY_MS`, 2 s
+    /// by default; `0` = the title's own centring), then auto-center smoothly.
     Auto = 1,
     /// Never auto-center vehicle camera while in a vehicle.
     Off = 2,

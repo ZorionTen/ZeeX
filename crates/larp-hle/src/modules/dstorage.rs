@@ -29,7 +29,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -167,7 +167,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let seeks = seek_penalty(&file);
     tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id, name));
     put(out, file)
 }
 
@@ -312,6 +312,9 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// The path the title opened it by: what a stream replacement is
+    /// matched on ([`replacement`]), and what a failed request says.
+    name: String,
     /// The file's length, asked of the host once ([`File::len`]).
     len: std::sync::OnceLock<u64>,
 }
@@ -319,12 +322,18 @@ struct File {
 impl File {
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
-    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
+    fn new(
+        file: std::fs::File,
+        seeks: Option<bool>,
+        id: Option<store::FileId>,
+        name: String,
+    ) -> Self {
         File {
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(seeks != Some(false)),
             id,
+            name,
             len: std::sync::OnceLock::new(),
         }
     }
@@ -1429,6 +1438,144 @@ fn fail(request: &Request, file: Option<&store::FileId>, hr: HRESULT, why: &str)
     hr
 }
 
+/// `LARP_REPLACE_STREAMS` (ported from Darner's `DARNER_REPLACE_STREAMS`):
+/// `archive@offset=path` entries separated by `;`, e.g.
+/// `data.rpf@293433344=D:\mods\input_icons_kbm.gfx`. Read once; an entry
+/// that does not parse or whose file cannot be read is reported and skipped.
+/// The named file's bytes serve the stream instead of the archive's — the
+/// keyboard prompt icons are put into the title this way.
+struct Replacement {
+    archive: String,
+    offset: u64,
+    bytes: Vec<u8>,
+    served: AtomicBool,
+}
+
+static REPLACEMENTS: LazyLock<Vec<Replacement>> = LazyLock::new(load_replacements);
+
+/// Reads the replacement table at once, so the boot log says whether
+/// `LARP_REPLACE_STREAMS` was seen and loaded.
+pub(crate) fn init_replacements() {
+    LazyLock::force(&REPLACEMENTS);
+}
+
+/// The value of the variable that names the table: `LARP_REPLACE_STREAMS`,
+/// or Darner's `DARNER_REPLACE_STREAMS` where the former is unset (a
+/// launcher written for Darner keeps working).
+fn replacements_spec() -> Option<std::ffi::OsString> {
+    std::env::var_os("LARP_REPLACE_STREAMS")
+        .or_else(|| std::env::var_os("DARNER_REPLACE_STREAMS"))
+}
+
+fn load_replacements() -> Vec<Replacement> {
+    let Some(spec) = replacements_spec() else {
+        tracing::info!("dstorage: LARP_REPLACE_STREAMS is not set (no stream replacements)");
+        return Vec::new();
+    };
+    let spec = spec.to_string_lossy().into_owned();
+    let mut table = Vec::new();
+    for entry in spec.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        let parsed = entry.split_once('=').and_then(|(key, path)| {
+            let (archive, offset) = key.split_once('@')?;
+            Some((
+                archive.trim().to_ascii_lowercase(),
+                offset.trim().parse::<u64>().ok()?,
+                path.trim(),
+            ))
+        });
+        let Some((archive, offset, path)) = parsed else {
+            tracing::warn!(entry, "dstorage: a replacement entry is not archive@offset=path");
+            continue;
+        };
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                tracing::info!(
+                    archive,
+                    offset,
+                    path,
+                    size = bytes.len(),
+                    "dstorage: replacement stream loaded"
+                );
+                table.push(Replacement {
+                    archive,
+                    offset,
+                    bytes,
+                    served: AtomicBool::new(false),
+                });
+            }
+            Err(error) => tracing::warn!(path, %error, "dstorage: a replacement file cannot be read"),
+        }
+    }
+    table
+}
+
+/// The archive name a path names, as the replacement table stores it: its file
+/// name, lower-cased (`data.rpf`, also for `G:\GTA\Data.RPF`).
+fn archive_name(path: &str) -> Option<String> {
+    Some(std::path::Path::new(path).file_name()?.to_string_lossy().to_ascii_lowercase())
+}
+
+/// The path of the file `request` reads from; empty for a request whose
+/// source is memory.
+fn source_path(request: &Request) -> &str {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return "";
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    &unsafe { &*request.source.cast::<Instance<File>>() }.state.name
+}
+
+/// The replacement for the stream at `offset` of the archive `path` names,
+/// if the user named one. Matched by the archive's file name.
+fn replacement(path: &str, offset: u64) -> Option<&'static [u8]> {
+    let name = archive_name(path)?;
+    let r = REPLACEMENTS
+        .iter()
+        .find(|r| r.offset == offset && r.archive == name)?;
+    if !r.served.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            archive = r.archive,
+            offset,
+            size = r.bytes.len(),
+            "dstorage: replacement stream served"
+        );
+    }
+    Some(&r.bytes)
+}
+
+/// Whether the user names a replacement for the stream at `offset` of the
+/// archive called `archive`, reduced to its file name as [`replacement`] does
+/// it, so a path and a bare name both match. Only where the file goes is looked
+/// at, never what it is called or what it holds: the prompt atlas is put into
+/// the title this way, and any file served for that stream carries the icons in
+/// place of the title's.
+pub fn replaces(archive: &str, offset: u64) -> bool {
+    replaces_in(&REPLACEMENTS, archive, offset)
+}
+
+/// [`replaces`] over a table, for the tests.
+fn replaces_in(table: &[Replacement], archive: &str, offset: u64) -> bool {
+    let Some(name) = archive_name(archive) else {
+        return false;
+    };
+    table.iter().any(|r| r.offset == offset && r.archive == name)
+}
+
+/// The offsets the user replaces streams of the archive `archive` (a file name or a
+/// path) at. For the startup check that says a replacement for the prompt icons'
+/// archive misses the stream they come from.
+pub fn replaced_offsets(archive: &str) -> Vec<u64> {
+    replaced_offsets_in(&REPLACEMENTS, archive)
+}
+
+/// [`replaced_offsets`] over a table, for the tests.
+fn replaced_offsets_in(table: &[Replacement], archive: &str) -> Vec<u64> {
+    let Some(name) = archive_name(archive) else {
+        return Vec::new();
+    };
+    table.iter().filter(|r| r.archive == name).map(|r| r.offset).collect()
+}
+
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
@@ -1488,6 +1635,30 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    // The user's file serves the uncompressed stream instead of the
+    // archive's — the keyboard prompt icons arrive here.
+    if options & ZLIB != 0 && bc == 0 && options & MEMORY_SOURCE == 0
+        && let Some(bytes) = replacement(source_path(request), request.offset)
+    {
+        if bytes.len() <= size {
+            let n = bytes.len();
+            return stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    out[..n].copy_from_slice(bytes);
+                    out[n..].fill(0);
+                    Ok(out.len())
+                })
+            })
+            .map(|()| Served::Plain)
+            .map_err(|hr| fail(hr, "a replacement stream"));
+        }
+        tracing::warn!(
+            offset = request.offset,
+            replacement = bytes.len(),
+            destination_size = size,
+            "dstorage: a replacement stream is larger than the destination and was not served"
+        );
+    }
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let file = file_id(request);
@@ -1881,6 +2052,7 @@ mod queue_tests {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
+            name: String::new(),
             len: std::sync::OnceLock::new(),
         };
         let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
@@ -1918,7 +2090,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         for (seeks, side_by_side) in [(Some(false), true), (Some(true), false), (None, false)] {
-            let state = File::new(std::fs::File::open(&path).unwrap(), seeks, None);
+            let state = File::new(std::fs::File::open(&path).unwrap(), seeks, None, String::new());
             assert_eq!(state.reader().is_some(), side_by_side, "{seeks:?}");
             let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
             let request = Request {
@@ -1962,6 +2134,7 @@ mod queue_tests {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
+            name: String::new(),
             len: std::sync::OnceLock::new(),
         };
         assert!(state.reader().is_none());
@@ -2758,7 +2931,7 @@ mod queue_tests {
     fn a_past_eof_file_read_fails_without_allocating_source_size() {
         let path = std::env::temp_dir().join(format!("larp-dstorage-eof-{}.bin", std::process::id()));
         std::fs::write(&path, b"hello").unwrap();
-        let state = File::new(std::fs::File::open(&path).unwrap(), None, None);
+        let state = File::new(std::fs::File::open(&path).unwrap(), None, None, String::new());
         let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
         let request = Request {
             options: 0,
@@ -2859,7 +3032,7 @@ mod failure_tests {
         std::fs::write(&at, bytes).unwrap();
         let file = std::fs::File::open(&at).unwrap();
         let id = store::FileId::of(path, &file);
-        let state = File::new(file, Some(false), id);
+        let state = File::new(file, Some(false), id, path.to_owned());
         (
             Instance::create(Object::new("dstorage file", &FILE_VTABLE), state),
             at,
@@ -3134,5 +3307,68 @@ mod failure_tests {
         assert!(value.contains("\\\""), "{value}");
         release::<File>(file.cast());
         std::fs::remove_file(&at).unwrap();
+    }
+}
+
+/// The stream replacement table (`LARP_REPLACE_STREAMS`).
+#[cfg(test)]
+mod replacement_tests {
+    use super::*;
+
+    /// A prompt atlas is recognised by where it is served, never by its name:
+    /// any file for the icon movie's stream counts, the same stream of another
+    /// archive or another offset does not.
+    #[test]
+    fn a_replacement_is_found_by_archive_and_offset_whatever_the_file() {
+        let table = [
+            Replacement {
+                archive: "data.rpf".to_owned(),
+                offset: 293_433_344,
+                bytes: b"an atlas".to_vec(),
+                served: AtomicBool::new(false),
+            },
+            Replacement {
+                archive: "data.rpf".to_owned(),
+                offset: 4_096,
+                bytes: b"a texture".to_vec(),
+                served: AtomicBool::new(false),
+            },
+            Replacement {
+                archive: "levels.rpf".to_owned(),
+                offset: 293_433_344,
+                bytes: b"another atlas".to_vec(),
+                served: AtomicBool::new(false),
+            },
+        ];
+        assert!(replaces_in(&table, "data.rpf", 293_433_344));
+        // The parse lower-cases the archive, and the file name matches that way too.
+        assert!(replaces_in(&table, "DATA.RPF", 293_433_344));
+        assert!(!replaces_in(&table, "data.rpf", 293_433_345), "its neighbour");
+        assert!(!replaces_in(&table, "levels.rpf", 4_096), "another archive");
+        assert!(!replaces_in(&[], "data.rpf", 293_433_344), "nothing configured");
+    }
+
+    /// The archive is reduced to its file name before it is compared, as the serve path
+    /// does it: a full path matches a configured bare name, in any case, and the offset
+    /// still has to be the same one.
+    #[test]
+    fn a_configured_archive_matches_by_file_name_whatever_the_path() {
+        let table = [Replacement {
+            archive: "data.rpf".to_owned(),
+            offset: 293_433_344,
+            bytes: b"an atlas".to_vec(),
+            served: AtomicBool::new(false),
+        }];
+        for path in ["data.rpf", "Data.RPF", r"G:\GTA6\data.rpf", r"G:\GTA6\DATA.RPF"] {
+            assert!(replaces_in(&table, path, 293_433_344), "{path}");
+        }
+        for path in ["data.rpf", r"G:\GTA6\data.rpf"] {
+            assert!(!replaces_in(&table, path, 293_433_345), "{path} at another offset");
+        }
+        assert!(!replaces_in(&table, r"G:\GTA6\levels.rpf", 293_433_344), "another archive");
+        // The startup check is offered every offset of the archive, by any path form.
+        assert_eq!(replaced_offsets_in(&table, "data.rpf"), [293_433_344]);
+        assert_eq!(replaced_offsets_in(&table, r"G:\GTA6\Data.RPF"), [293_433_344]);
+        assert!(replaced_offsets_in(&table, "levels.rpf").is_empty());
     }
 }

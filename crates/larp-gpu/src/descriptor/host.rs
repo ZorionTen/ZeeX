@@ -452,10 +452,27 @@ pub(super) fn title_end(size: u32) -> u32 {
 }
 
 /// Diagnostics: the highest title slot a device call wrote (plus one; 0:
-/// none), and the writes at or past the host's title slots.
-#[cfg(feature = "diagnostics")]
+/// none), and the writes at or past the host's title slots ([`wrote_line`]).
+/// Kept when the record of `crate::shows` is on (`LARP_SHOWS`), which is
+/// what says the line.
 pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Diagnostics (`crate::shows`): the highest title slot a device call wrote,
+/// and the writes at or past the host's title slots, since the start. Said
+/// per frame when the record runs.
+pub(crate) fn wrote_line() {
+    if !crate::shows::on() {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let [highest, past] = DEVICE_WRITES.each_ref().map(|c| c.load(Relaxed));
+    tracing::info!(
+        "  title slots device calls wrote, since the start: the highest {} (the host's title slots end at {}), {past} writes at or past that end",
+        highest.saturating_sub(1),
+        larp_shader::emit::view_title_limit(),
+    );
+}
 
 /// The most samplers a host sampler heap takes, and what shaders clamp a
 /// computed sampler index to.
@@ -676,7 +693,6 @@ impl HostHeap {
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
-            #[cfg(feature = "diagnostics")]
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
@@ -1112,12 +1128,6 @@ pub(crate) mod drawstat {
             v[COPIES_HELD_AGAIN],
             v[REPEAT_COMPARED],
             v[REPEAT_DIFFERENT],
-        );
-        let [highest, past] = super::DEVICE_WRITES.each_ref().map(|c| c.load(Relaxed));
-        tracing::debug!(
-            "  title slots device calls wrote, since the start: the highest {} (the host's title slots end at {}), {past} writes at or past that end",
-            highest.saturating_sub(1),
-            larp_shader::emit::view_title_limit(),
         );
     }
 }
@@ -1899,9 +1909,9 @@ impl HostHeap {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
-        // below the host's own regions).
-        #[cfg(feature = "diagnostics")]
-        if !for_draw {
+        // below the host's own regions), counted for `crate::shows`'s line
+        // (`wrote_line`) while its record runs.
+        if !for_draw && crate::shows::on() {
             use std::sync::atomic::Ordering::Relaxed;
             DEVICE_WRITES[0].fetch_max(u64::from(index) + 1, Relaxed);
             if index >= self.count {
