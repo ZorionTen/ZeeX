@@ -466,8 +466,11 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
-            for &slot in &slots {
-                heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
+            for f in &framed {
+                // Per-frame views describe placed memory inline. Their title object is never needed.
+                super::host::null_for(&f.view, cpu(heap, f.slot));
+                super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+                heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
@@ -799,6 +802,19 @@ pub(crate) struct Kept {
     texture: Option<super::host::TextureUse>,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(resource) = &self.staged.resource
+            && let Some(heap) = heap()
+        {
+            // Staged::drop publishes the slot to other threads and retires the resource.
+            // Replace the descriptor while we still own both.
+            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
+            super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
+        }
+    }
 }
 
 /// The kept views of table entries, by the entry's index, in pages made at
@@ -2066,45 +2082,17 @@ impl Mine {
     }
 }
 
-/// The kept view of table entry `i`, retired now because the title
-/// released the resource it answers for `generation`: its key cleared
-/// first (a bind finds it answers no more), its place cleared with it,
-/// and its view handed back for the caller to [`retire`] (its slot and
-/// host resource let go only once no live list could still be reading
-/// it, the module notes "The order of lists"). `None` if `generation` no
-/// longer answers (a later generation's making already replaced or is
-/// replacing it, which retires this one on its own path), or the entry
-/// holds no view to retire (already let go by [`sweep`]).
-fn forgot_in(table: &Table, ranged: &Mutex<Option<Ranged<u32, u32>>>, i: u32, generation: u32) -> Option<Ended> {
-    let e = table.made(i)?;
-    let key = e.key.load(Acquire);
-    if !answers(key, generation) || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err() {
-        return None;
-    }
-    moved_now();
-    count(N::Cleared);
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
-    e.view.store(std::ptr::null_mut(), Release);
-    let kept = held.take()?;
-    if kept.range.is_some()
-        && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-    {
-        ranged.remove(i);
-    }
-    Some(Ended::Kept(kept))
-}
-
-/// The title released the resource table entry `i` answers for at
-/// `generation`: its kept view, if it still has one, is retired now
-/// (not left for [`sweep`] to find, which may be held back for seconds
-/// under load, `#4810`), so the layer's own reference beside the slot
-/// (`Staged::resource`) is let go in the release path, before the title's
-/// other references are, and the host cannot destroy the object while a
-/// descriptor still shows it.
+/// The title released a resource whose views were table entries
+/// (`super::forget`): entry `i`'s view of `generation` answers no more.
+/// Called with the view table locked.
 pub(crate) fn forgot(i: u32, generation: u32) {
     count(N::Releases);
-    if let Some(ended) = forgot_in(&TABLE, &RANGED, i, generation) {
-        retire(ended);
+    if let Some(e) = entry_made(i) {
+        let key = e.key.load(Acquire);
+        if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+            moved_now();
+            count(N::Cleared);
+        }
     }
 }
 
@@ -2654,6 +2642,63 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "requires a D3D12 device and its own process for the staging heap"]
+    fn retired_slots_clear_the_descriptor_after_the_last_list() {
+        use windows::core::Interface;
+        let device = &crate::host::host().expect("D3D12 host").device;
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 3,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            ..Default::default()
+        };
+        // SAFETY: the heap has one reserved slot followed by our two staging slots.
+        let heap_obj: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc) }.unwrap();
+        let base = unsafe { heap_obj.GetCPUDescriptorHandleForHeapStart() };
+        let step = unsafe { device.GetDescriptorHandleIncrementSize(desc.Type) };
+        use_region(&heap_obj, base.ptr, step, 1, 2, None);
+        let heap = heap().unwrap();
+        assert!(region_in(&heap_obj));
+        let buffer = crate::host::host().unwrap().upload_buffer(crate::hostmem::Pool::Bind, 256).unwrap().0;
+        let object = buffer.as_raw() as usize;
+        let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { NumElements: 64, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
+            },
+        };
+        let mut live = Live::default();
+        live.begin();
+        for slot in 0..2 {
+            crate::byteviews::srv(device, &buffer, &raw, 4, cpu(heap, slot));
+        }
+        let mut kept = fake_kept(0, None);
+        let k = Arc::get_mut(&mut kept).unwrap();
+        k.view = View::Shader(0, None);
+        k.staged.index = heap.base;
+        k.staged.resource = Some(buffer.clone());
+        retire(Ended::Kept(kept));
+
+        let mut placed = [0; 14];
+        placed[0] = BUFFER;
+        let set = FrameSet::new();
+        set.add(heap, Framed {
+            view: View::Placed(false, placed, [0; 16]), slot: 1, index: heap.base + 1,
+            range: (0, 256), stamp: 0, resolved: None, why: 0,
+        }, Some(buffer.clone()));
+        drop(set);
+        assert!(heap.free.lock().unwrap().is_empty());
+        let shown = || [0, 1].map(|slot| crate::shows::shown_object(cpu(heap, slot).ptr));
+        assert_eq!(shown(), [Some(object); 2]);
+        live.end();
+        assert_eq!(*heap.free.lock().unwrap(), [0, 1]);
+        assert_eq!(shown(), [None; 2], "free kept and per-frame slots still show a resource");
+    }
+
     fn init_page(table: &Table, page_idx: usize) {
         let _ = table.0[page_idx].get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
     }
@@ -2668,6 +2713,7 @@ mod tests {
     ) {
         let e = table.entry(idx).expect("valid page index");
         e.used.store(used, Relaxed);
+        e.key.store(key_val, Release);
         if let Some((a, b)) = range {
             ranged
                 .lock()
@@ -2675,13 +2721,7 @@ mod tests {
                 .get_or_insert_with(Ranged::default)
                 .insert(idx, 1, a, b);
         }
-        let kept = fake_kept(key_val, range);
-        // As `put_kept` writes them: the kept view, then its place.
-        *e.kept.lock().unwrap() = Some(kept);
-        e.view.store(e.kept.lock().unwrap().as_ref().map_or(std::ptr::null_mut(), |k| Arc::as_ptr(k).cast_mut()), Release);
-        // The place before the key, as `put_kept` writes it: a bind that
-        // reads the key finds the place already there.
-        e.key.store(key_val, Release);
+        *e.kept.lock().unwrap() = Some(fake_kept(key_val, range));
     }
 
     #[test]
@@ -2768,46 +2808,6 @@ mod tests {
         let ready = order.ready();
         assert_eq!(ready.len(), 40);
         assert!(ready.len() >= REAPED_FROM);
-    }
-
-    #[test]
-    fn forgot_retires_the_kept_view_at_once_instead_of_waiting_for_sweep() {
-        let table = Table([const { OnceLock::new() }; PAGES]);
-        let ranged = Mutex::new(None);
-        let idx = 7u32;
-        let generation = 3u32;
-        // As `put_kept`/`take_kept` encode it: the generation above, the
-        // staged slot's heap index below (`fake_kept`'s is 0).
-        let key_val = u64::from(generation) << 32;
-        init_page(&table, idx as usize / PAGE);
-        // As `take_kept` would leave it: `used` fresh (just bound), the
-        // key answering `generation`, a range so the ranged index is
-        // exercised too (`#4810`: the host destroyed an object while a
-        // staged view, not yet retired by `sweep`, still showed it).
-        put_entry(&table, &ranged, idx, 10, key_val, Some((0x2000, 0x2100)));
-        let e = table.made(idx).expect("page just initialized");
-        assert!(!e.view.load(Acquire).is_null(), "put_entry must leave a view in place");
-
-        // The wrong generation, or the key already moved on: nothing to
-        // retire, the entry stands.
-        assert!(forgot_in(&table, &ranged, idx, generation + 1).is_none());
-        assert!(e.kept.lock().unwrap().is_some());
-
-        // The title released the resource: the view is retired now, not
-        // left pinned (and the host's reference beside it, `Staged`,
-        // held back) until `sweep` next visits this entry.
-        let ended = forgot_in(&table, &ranged, idx, generation).expect("the generation answers, there is a view to retire");
-        assert!(matches!(ended, Ended::Kept(_)));
-        assert_eq!(e.key.load(Acquire), 0, "a bind must find it answers no more");
-        assert!(e.view.load(Acquire).is_null(), "a bind with no lock must find no view either");
-        assert!(e.kept.lock().unwrap().is_none(), "the kept view (and the resource reference beside it) must be gone");
-        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0, "its range must be out of the index too");
-
-        // Once retired, forgetting it again finds nothing (idempotent:
-        // `descriptor::forget` only calls this once per release, but a
-        // racing second call must not panic or retire another entry's
-        // view).
-        assert!(forgot_in(&table, &ranged, idx, generation).is_none());
     }
 
     #[test]

@@ -17,10 +17,7 @@
 //! - No vehicle camera auto-center (`controls.ini` `vehicle_auto_center = 0`,
 //!   or `LARP_VEHICLE_AUTO_CENTER=0`): the call to the follow camera's
 //!   auto-center update is hooked; while the player is in a vehicle the
-//!   camera is held where the player left it, its springs at rest. In `auto`
-//!   (`vehicle_auto_center = auto`) the camera is held from the last mouse
-//!   motion for `LARP_AUTO_CENTER_DELAY_MS` (1.5 s by default, `0` = the
-//!   title's own centring) and then follows the title's centring again.
+//!   camera is held where the player left it, its springs at rest.
 //!
 //! Ported (reduced) from Darner (`crates/darner-hle/src/mousehook.rs`,
 //! GPL-3.0, TrustNo1; the same upstream as `crate::mousehook`): the seat read from the
@@ -60,12 +57,9 @@ const CAM_DOMINANT_DIRECTOR: usize = 0x098c_14e8;
 /// `camBaseDirector::m_RenderState` (`0=rendering, 1=in, 2=out, 3=not rendering`; `0x1401a1f1c`, `0x1420096c3`).
 const CAM_DIR_RENDER_STATE_OFF: u64 = 0x258;
 const CAM_DIR_PAUSED_OFF: u64 = 0x25e;
-/// In `auto` mode, hold the vehicle camera free for this long after mouse
-/// motion, then let the title smoothly auto-center behind the vehicle:
-/// `LARP_AUTO_CENTER_DELAY_MS`, 1.5 s by default (ported from Darner's
-/// `DARNER_AUTO_CENTER_DELAY_MS`). `0` keeps the title's own centring: `auto`
-/// then behaves as `on` does.
-static AUTO_CENTER_IDLE_DELAY_MS: LazyLock<u32> = LazyLock::new(env_auto_center_delay_ms);
+/// In `auto` mode, hold the vehicle camera free for 1.5 s after mouse motion,
+/// then let the title smoothly auto-center behind the vehicle.
+const AUTO_CENTER_IDLE_DELAY_US: u64 = 1_500_000;
 
 const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
@@ -98,7 +92,10 @@ const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
+/// What `controls.ini` / the menu ask for now (live).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
+/// The image is build 1.0.2.1 and its base is known: the seat can be read.
+static BUILD_OK: AtomicBool = AtomicBool::new(false);
 static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
 static LAST_MOUSE_MOVE_US: AtomicU64 = AtomicU64::new(0);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -107,8 +104,7 @@ fn now_us() -> u64 {
     START.elapsed().as_micros() as u64 + 1
 }
 
-/// Records live mouse motion for `vehicle_auto_center = auto`
-/// (`LARP_AUTO_CENTER_DELAY_MS` hold).
+/// Records live mouse motion for `vehicle_auto_center = auto` (1.5 s hold).
 pub fn note_mouse_motion() {
     if AC_HOOKED.load(Ordering::Relaxed)
         && AUTO_CENTER_MODE.load(Ordering::Relaxed) == AutoCenterMode::Auto as u8
@@ -122,49 +118,19 @@ pub fn auto_center_hook_active() -> bool {
     AC_HOOKED.load(Ordering::Relaxed)
 }
 
-fn should_bypass_auto_center_at(
-    mode: AutoCenterMode,
-    delay_ms: u32,
-    last_move_us: u64,
-    now: u64,
-) -> bool {
+fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u64) -> bool {
     match mode {
         AutoCenterMode::Off => true,
         AutoCenterMode::On => false,
-        // `0` is the title's own centring: no hold, as in `on`.
         AutoCenterMode::Auto => {
-            delay_ms > 0
-                && last_move_us != 0
-                && now.saturating_sub(last_move_us) < u64::from(delay_ms) * 1_000
+            last_move_us != 0 && now.saturating_sub(last_move_us) < AUTO_CENTER_IDLE_DELAY_US
         }
     }
 }
 
 fn should_bypass_auto_center() -> bool {
     let mode = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed));
-    should_bypass_auto_center_at(
-        mode,
-        *AUTO_CENTER_IDLE_DELAY_MS,
-        LAST_MOUSE_MOVE_US.load(Ordering::Relaxed),
-        now_us(),
-    )
-}
-
-/// The delay `LARP_AUTO_CENTER_DELAY_MS` names: 1.5 s when the value is
-/// missing or not a number, `0` (no hold: the title centres at once) kept,
-/// and anything past 10 s clamped to it.
-fn parse_delay(value: Option<&str>) -> u32 {
-    value
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(1_500)
-        .min(10_000)
-}
-
-fn env_auto_center_delay_ms() -> u32 {
-    let value = std::env::var("LARP_AUTO_CENTER_DELAY_MS")
-        .or_else(|_| std::env::var("DARNER_AUTO_CENTER_DELAY_MS"))
-        .ok();
-    parse_delay(value.as_deref())
+    should_bypass_auto_center_at(mode, LAST_MOUSE_MOVE_US.load(Ordering::Relaxed), now_us())
 }
 
 /// Updates the live vehicle camera auto-center mode (used by `F10 -> Controls`).
@@ -224,7 +190,12 @@ fn ptr_ok_u16(at: u64) -> bool {
 
 /// Keyboard driving is on (and the build known).
 pub fn keyboard_driving() -> bool {
-    KEYBOARD_DRIVING.load(Ordering::Relaxed)
+    BUILD_OK.load(Ordering::Acquire) && KEYBOARD_DRIVING.load(Ordering::Relaxed)
+}
+
+/// Turns keyboard driving on or off live (`F10 -> Controls`); it works once the build is known.
+pub fn set_keyboard_driving(on: bool) {
+    KEYBOARD_DRIVING.store(on, Ordering::Relaxed);
 }
 
 /// Turns on what `controls.ini` / the environment ask for, if the image is
@@ -238,19 +209,20 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
     let weapon_read = mouse::weapon_read_wanted();
     let flight_keys = mouse::flight_keys_wanted();
-    if !driving && !hook_auto_center && !weapon_read && !flight_keys {
-        return;
-    }
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!(
-            "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
-        );
+        if driving || hook_auto_center || weapon_read || flight_keys {
+            tracing::warn!(
+                "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
+            );
+        }
         return;
     }
+    // (Always for this build, so that keyboard driving can be turned on from the menu while
+    // playing: the seat is read only where a feature that needs it is on.)
     BASE.store(base, Ordering::Release);
+    BUILD_OK.store(true, Ordering::Release);
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if driving {
-        KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
         tracing::info!(
             "vehicle controls: keyboard driving on (W / S are gas / brake at the wheel)"
         );
@@ -285,9 +257,7 @@ unsafe fn install_auto_center(base: usize, mode: AutoCenterMode) {
             AC_HOOKED.store(true, Ordering::Release);
             tracing::info!(
                 mode = mode.as_str(),
-                delay_ms = *AUTO_CENTER_IDLE_DELAY_MS,
-                "vehicle controls: camera auto-center hook installed (F8 cycles auto/off/on; \
-                 auto holds for LARP_AUTO_CENTER_DELAY_MS after the last mouse motion, 0 = the title's own)"
+                "vehicle controls: camera auto-center hook installed (F8 cycles auto/off/on)"
             );
         }
         Err(e) => {
@@ -395,12 +365,35 @@ fn in_play(base: usize) -> bool {
     }
 }
 
+/// Lets [`seat`], [`playing`] and [`is_cinematic_camera_active`] read the
+/// image at `base` for a reader that is not one of this module's options
+/// (`crate::fov`).
+///
+/// # Safety
+/// `base` is the mapped build 1.0.2.1 image.
+pub unsafe fn know_image(base: usize) {
+    BASE.store(base, Ordering::Release);
+}
+
+/// The title is in play: no front end, pause or map.
+pub fn playing() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    base != 0 && in_play(base)
+}
+
 /// Where the local player sits: none on foot, out of play, or when neither
-/// feature is on.
+/// feature nor another reader ([`know_image`]) is on.
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);
-    let seat = if base == 0 || !in_play(base) {
+    let reason;
+    let mut ped_handle = 0u32;
+    let mut vehicle_handle = 0u32;
+    let seat = if base == 0 {
+        reason = "hook_not_installed";
+        Seat::None
+    } else if !in_play(base) {
+        reason = "not_in_play";
         Seat::None
     } else {
         // SAFETY: the 1.0.2.1 image's local player, then its entity state,
@@ -408,26 +401,47 @@ pub fn seat() -> Seat {
         unsafe {
             let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
             if !ptr_ok(player) {
+                reason = "invalid_local_player";
                 Seat::None
             } else {
-                let handle = ((player + 0x9c) as *const u32).read_unaligned();
-                match vehicle_ped_is_in(base, player, handle) {
-                    None => Seat::None,
-                    Some(veh) if is_driver_of(base, veh, player) => {
-                        if is_aircraft(veh) {
-                            Seat::AircraftPilot
+                ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
+                match vehicle_ped_is_in(base, player, ped_handle) {
+                    None => {
+                        reason = "no_vehicle_component_or_invalid_ped_handle";
+                        Seat::None
+                    }
+                    Some(veh) => {
+                        vehicle_handle = ((veh + 0x9c) as *const u32).read_unaligned();
+                        if is_driver_of(base, veh, player) {
+                            reason = "driver";
+                            if is_aircraft(veh) {
+                                Seat::AircraftPilot
+                            } else {
+                                Seat::Driver
+                            }
                         } else {
-                            Seat::Driver
+                            reason = "not_driver_or_seat_component_unavailable";
+                            Seat::Passenger
                         }
                     }
-                    Some(_) => Seat::Passenger,
                 }
             }
         }
     };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(?seat, "vehicle controls: seat changed");
+        // Info, not debug: a release build caps play.log at info however
+        // LARP_LOG is set, and the input reports that need this line (seat
+        // changes between driver and passenger, #5931/#1262) can only read
+        // it from a stock zip-logs. It fires only on change, so volume is a
+        // handful of lines per session.
+        tracing::info!(
+            ?seat,
+            reason,
+            ped_handle = %format!("{ped_handle:#010x}"),
+            vehicle_handle = %format!("{vehicle_handle:#010x}"),
+            "vehicle controls: seat changed"
+        );
     }
     seat
 }
@@ -480,7 +494,10 @@ pub fn is_cinematic_camera_active() -> bool {
         unsafe { cinematic_camera_active_in(base) }
     };
     if LAST.swap(active, Ordering::Relaxed) != active {
-        tracing::debug!(cinematic = active, director, "vehicle controls: cinematic camera changed");
+        // Info for the same reason as the seat line above: the change-only
+        // camera state is what #5931-class input reports need from a
+        // release zip-logs, and it fires once per toggle, not per frame.
+        tracing::info!(cinematic = active, director, "vehicle controls: cinematic camera changed");
     }
     active
 }
@@ -747,6 +764,24 @@ mod tests {
         buf[off..off + 4].copy_from_slice(&val.to_ne_bytes());
     }
 
+    /// Keyboard driving follows the menu at once, and only on the supported build.
+    #[test]
+    fn keyboard_driving_follows_the_setting_live() {
+        let was = (
+            BUILD_OK.load(Ordering::Relaxed),
+            KEYBOARD_DRIVING.load(Ordering::Relaxed),
+        );
+        BUILD_OK.store(false, Ordering::Release);
+        set_keyboard_driving(true);
+        assert!(!keyboard_driving());
+        BUILD_OK.store(true, Ordering::Release);
+        assert!(keyboard_driving());
+        set_keyboard_driving(false);
+        assert!(!keyboard_driving());
+        BUILD_OK.store(was.0, Ordering::Release);
+        KEYBOARD_DRIVING.store(was.1, Ordering::Relaxed);
+    }
+
     #[test]
     fn helicopter_model_uses_aircraft_controls() {
         // is_aircraft clears the vehicle pointer's low four flag bits.
@@ -765,90 +800,27 @@ mod tests {
     }
 
     #[test]
-    fn auto_center_mode_delays_and_cycles() {
-        assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 2_000, 100, 200));
-        assert!(should_bypass_auto_center_at(
-            AutoCenterMode::Off,
-            2_000,
-            0,
-            10_000_000
-        ));
+    fn auto_center_mode_delays_for_1_5s_and_cycles() {
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200));
+        assert!(should_bypass_auto_center_at(AutoCenterMode::Off, 0, 10_000_000));
         // Auto mode: no mouse motion yet -> allow centering.
-        assert!(!should_bypass_auto_center_at(
-            AutoCenterMode::Auto,
-            2_000,
-            0,
-            500_000
-        ));
-        // Within the delay of mouse motion -> hold camera free.
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 0, 500_000));
+        // Within 1.5 s of mouse motion -> hold camera free.
         assert!(should_bypass_auto_center_at(
             AutoCenterMode::Auto,
-            2_000,
             1_000_000,
-            2_999_999
+            2_499_999
         ));
-        // At/after the delay idle -> smoothly auto-center.
+        // At/after 1.5 s idle -> smoothly auto-center.
         assert!(!should_bypass_auto_center_at(
             AutoCenterMode::Auto,
-            2_000,
             1_000_000,
-            3_000_000
+            2_500_000
         ));
         AUTO_CENTER_MODE.store(AutoCenterMode::On as u8, Ordering::SeqCst);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Auto);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Off);
         assert_eq!(cycle_auto_center(), AutoCenterMode::On);
-    }
-
-    /// `LARP_AUTO_CENTER_DELAY_MS` (Darner's name too): 1.5 s by default, `0`
-    /// left as the title's own centring, junk read as the default, past 10 s
-    /// clamped, and the hold measured from the last motion.
-    #[test]
-    fn the_auto_center_delay_is_the_variable_or_1500_ms() {
-        assert_eq!(parse_delay(None), 1_500, "unset");
-        assert_eq!(parse_delay(Some("")), 1_500, "empty");
-        assert_eq!(parse_delay(Some(" nope ")), 1_500, "not a number");
-        assert_eq!(parse_delay(Some("0")), 0, "the title's own centring");
-        assert_eq!(parse_delay(Some("750")), 750);
-        assert_eq!(parse_delay(Some(" 3500 ")), 3_500, "cmd keeps the spaces");
-        assert_eq!(parse_delay(Some("60000")), 10_000, "clamped");
-        // `0` holds for nothing, whatever the clock and whatever was seen: the
-        // title centres as it does with the switch off (Darner's `hold_for`).
-        for (last, now) in [(0, 0), (1_000_000, 1_000_000), (1_000_000, 1_001_000)] {
-            assert!(
-                !should_bypass_auto_center_at(AutoCenterMode::Auto, 0, last, now),
-                "{last} -> {now}"
-            );
-        }
-        // A delay that is on holds inside it only, and never without a look.
-        assert!(should_bypass_auto_center_at(
-            AutoCenterMode::Auto,
-            2_000,
-            1_000_000,
-            1_001_000
-        ));
-        assert!(should_bypass_auto_center_at(
-            AutoCenterMode::Auto,
-            2_000,
-            1_000_000,
-            2_999_999
-        ));
-        assert!(!should_bypass_auto_center_at(
-            AutoCenterMode::Auto,
-            2_000,
-            1_000_000,
-            3_000_000
-        ));
-        assert!(!should_bypass_auto_center_at(
-            AutoCenterMode::Auto,
-            2_000,
-            1_000_000,
-            9_000_000
-        ));
-        assert!(
-            !should_bypass_auto_center_at(AutoCenterMode::Auto, 2_000, 0, 500_000),
-            "no look seen: the title centres"
-        );
     }
 
     #[test]
