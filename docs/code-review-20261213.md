@@ -136,3 +136,20 @@ granularity.
 C++ under `larp-gpu/d3d12ma/`, the build scripts (`build.rs` ×N) and the test
 trees under `tests/` got only a glance, and `larp-loader`'s two largest files
 (`windows.rs`, `console_insn.rs`) were flagged by size but not read line by line.
+
+## Status
+
+**Pass 1 is implemented** on branch `review-pass-1` (commit `4e140e6e`), reviewed
+`SHIP` before any compiler saw it: the dead value in `blocks()`, the duplicated
+placement decode behind `count_placement`, `HEAP_*` named kind codes, `RAM_TIERS`
+as a table, `names_all`/`names_none` over one `classify`, `desc_matches`, and five
+comment trims. Two review findings were corrected on the way — the texheap call
+cannot be dropped at all (the shim writes both out-pointers) and the "6 GB card"
+figures live in `SMALL_CARD_BLOCK`'s doc, not the module doc.
+
+**Deferred, and why:** every file split, the `run()`/`main()` phase extraction,
+`lay_out`'s packing extraction, the BDD extraction and the `hooks.rs` skeleton are
+structural — they need a compiler and a lap, not a text pass. The `cfg`
+asymmetries, the `let _ =` error-handling convention and the test fixes are the
+same.
+
