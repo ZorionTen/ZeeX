@@ -621,13 +621,16 @@ whose manifest or hashes do not check out, and first keeps a
 `<timestamp>-prerestore` copy of the live tree, so a restore can itself be undone.
 
 **Shared with the launcher.** `ZeeX-Launcher`'s Save manager writes the same store and reads the
-same `manifest.txt` (`source`, `created`, `files`, `bytes`, then per-file `sha256`), so either
-tool lists the other's snapshots. The lock is `<store>/.lock` as a directory (`mkdir` succeeds or
-it is held, a `pid` file inside names the holder, and one older than ten minutes is stale and
-broken), because the launcher's runtime has no `flock`. Per-container snapshots are
-launcher-only: they carry `scope: container=<dir>` and this script refuses to restore one, since
-a partial snapshot restored over the whole tree would wipe every other container. A snapshot with
-no scope line is a whole tree and either tool restores it.
+same `manifest.txt` (`source`, `created`, `files`, `bytes`, optional `title`, then per-file
+`sha256`), so either tool lists the other's snapshots; the launcher's whole-tree backups carry a
+`title:` line and this script prints it in `list`. The verifier treats any `key: value` header
+line as metadata and requires every other line to match `^[0-9a-f]{64}  `. The lock is
+`<store>/.lock` as a directory (`mkdir` succeeds or it is held, a `pid` file inside names the
+holder, and one older than ten minutes is stale and broken), because the launcher's runtime has
+no `flock`. Legacy per-container snapshots from the previous launcher build carry
+`scope: container=<dir>` and this script refuses to restore one, since a partial snapshot
+restored over the whole tree would wipe every other container. A snapshot with no scope line is
+a whole tree and either tool restores it.
 
 ### The copy wall is re-copies, not first copies (run 20261202-132044)
 

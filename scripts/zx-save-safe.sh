@@ -185,10 +185,23 @@ verify_snapshot() {
         { echo "manifest says $n files, the snapshot holds $(files "$dir")"; return 1; }
     [ "$(bytes "$dir")" -eq "$b" ] ||
         { echo "manifest says $b bytes, the snapshot holds $(bytes "$dir")"; return 1; }
+    local hash_re='^[0-9a-f]{64}  .+$' header_re='^[A-Za-z][A-Za-z0-9_.-]*:.*$'
     while IFS= read -r line; do
-        case $line in source:*|created:*|files:*|bytes:*|scope:*|'') continue ;; esac
-        hash=${line%%  *}
-        rel=${line#*  }
+        if [[ $line =~ $hash_re ]]; then
+            hash=${line:0:64}
+            rel=${line:66}
+        elif [[ $line =~ $header_re ]]; then
+            # Header lines are `key: value` (source, created, files, bytes, scope,
+            # title, and any future key). They are metadata, never file entries,
+            # so a title with spaces or colons is harmless.
+            continue
+        elif [ -z "$line" ]; then
+            # A blank line is skipped by the launcher's reader too, so the two
+            # verifiers agree on what a manifest may hold.
+            continue
+        else
+            echo "manifest has a line this script does not understand: $line"; return 1
+        fi
         # The manifest is plain text in the store; a hand-edited or corrupted one
         # could name anything on the box. Only relative paths that stay inside
         # the snapshot are used, so nothing outside it is ever read or trusted.
@@ -358,15 +371,18 @@ list)
         any=1
         d="$SAFE/$n"
         when=$(date -u -d "@$(stat -c %Y "$d")" +'%Y-%m-%d %H:%MZ')
+        title=$(sed -n 's/^title: //p' "$d/manifest.txt" 2>/dev/null | head -1)
+        label=""
+        if [ -n "$title" ]; then label="  title: $title"; fi
         mark=""
         [ "$n" = "$newest" ] && mark=" (latest)"
         case $n in *-prerestore*) mark="$mark (pre-restore copy)" ;; esac
         # A launcher snapshot holds one container and is not this script's to restore.
         if [ -n "$(snapshot_scope "$d")" ]; then mark="$mark (one container, the launcher restores it)"; fi
         if reason=$(verify_snapshot "$d"); then
-            echo "zx-save-safe: $n  $when  $(sed -n 's/^files: //p' "$d/manifest.txt") files  $(du -sh "$d" | cut -f1)$mark"
+            echo "zx-save-safe: $n  $when$label  $(sed -n 's/^files: //p' "$d/manifest.txt") files  $(du -sh "$d" | cut -f1)$mark"
         else
-            echo "zx-save-safe: $n  $when  INVALID - $reason$mark"
+            echo "zx-save-safe: $n  $when$label  INVALID - $reason$mark"
         fi
     done < <(snapshots)
     [ "$any" -eq 1 ] || echo "zx-save-safe: no snapshots in $SAFE yet"
