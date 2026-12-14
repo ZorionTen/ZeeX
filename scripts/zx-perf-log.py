@@ -33,6 +33,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "docs" / "perf-history.md"
 BENCH = ROOT / "scripts" / "zx-bench-picture.txt"
+# The game folder the gate checks (scripts/zx-arm-check.sh's GAME): the
+# accelerator is installed there, not in this repo.
+GAME = Path(os.environ.get("GAME") or "/mnt/d/Installed_Games/GTA6/GTA6.Xbox.v1.0.2.1-CYBERLEEK")
 # The scene the history is measured on: the Series S console profile.
 SCENE = "series-s"
 MARK = "<!-- rows added by scripts/zx-perf-log.py go above this line -->"
@@ -105,6 +108,29 @@ def picture_problems(log):
         elif got != want:
             problems.append(f"{key}={got}, and the picture says {want}")
     return problems
+
+
+# A third-party graphics proxy that lives as files in <game>/zx and sets no
+# LARP_* variable, so the picture check above cannot see it: ~4.7 % frame time
+# at the same picture (45.1 / 44.7 ms against a 47.1 ms control). A run with it
+# installed is the accelerated measurement, not the engine alone.
+ACCELERATOR = ("zx/dxgi.dll", "zx/dlssg_sm86.ini", "zx/dlssg_sm86", "zx/.zeex-upscaler.json")
+
+
+def accelerator_files():
+    """The files the accelerator installs under the game folder (whether or not they are there)."""
+    return [GAME / p for p in ACCELERATOR]
+
+
+def accelerator_problems(log):
+    """What the accelerator does to this run. Empty: the run is the engine alone."""
+    installed = [p.relative_to(GAME).as_posix() for p in accelerator_files() if p.exists()]
+    if not installed:
+        return []
+    return [
+        f"{', '.join(installed)} in the game's zx/: this run is the accelerated "
+        "measurement (~4.7 % faster at the same picture), not the engine's own"
+    ]
 
 
 def q(values, p):
@@ -245,6 +271,24 @@ def main():
     if problems:
         print("zx-perf-log: outside the picture, writing anyway (--allow-any-config):", file=sys.stderr)
         for p in problems:
+            print(f"  - {p}", file=sys.stderr)
+
+    accel = accelerator_problems(a.log)
+    if accel and not a.allow_any_config:
+        print("zx-perf-log: the accelerator is installed; nothing written:", file=sys.stderr)
+        for p in accel:
+            print(f"  - {p}", file=sys.stderr)
+        print("  (--allow-any-config writes it anyway, labelled the accelerated measurement)",
+              file=sys.stderr)
+        sys.exit(65)
+    if accel:
+        # The label is what the chart plots and the note is the only free text the
+        # markdown table carries, so an allowed row cannot pass as the engine's own.
+        a.label = f"{a.label} (accelerated)"
+        a.note = f"accelerated measurement: {a.note}"
+        print(f"zx-perf-log: accelerator installed, writing anyway (--allow-any-config) "
+              f"as {a.label!r}:", file=sys.stderr)
+        for p in accel:
             print(f"  - {p}", file=sys.stderr)
 
     m = mine(a.log)

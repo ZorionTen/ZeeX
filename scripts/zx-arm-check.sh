@@ -241,6 +241,27 @@ else
     [ "$mismatch" -eq 0 ] && ok "measurement picture settings match scripts/zx-bench-picture.txt"
 fi
 
+# 4d. No third-party graphics proxy installed as files. The upscaler worth ~4.7 %
+#     frame time (45.1 / 44.7 ms against a 47.1 ms control) at the same picture
+#     sets no LARP_* variable at all: it is dxgi.dll, dlssg_sm86.ini, the
+#     dlssg_sm86\ folder and the launcher's .zeex-upscaler.json receipt in zx\,
+#     so 4c cannot see it. A lap with those installed is a different measurement,
+#     not a faster engine, and must be declared as such instead of passing as a
+#     normal one:
+#       ZX_MEASURE_ACCELERATOR=1   this run IS the accelerated measurement
+accel=()
+for f in 'zx\dxgi.dll' 'zx\dlssg_sm86.ini' 'zx\dlssg_sm86' 'zx\.zeex-upscaler.json'; do
+    [ -e "$GAME/${f//\\//}" ] && accel+=("$f")
+done
+if [ "${#accel[@]}" -eq 0 ]; then
+    ok "no accelerator files in zx\\ (the measurement is the engine alone)"
+elif [ "${ZX_MEASURE_ACCELERATOR:-0}" = 1 ]; then
+    ok "accelerator files present, and this run is declared the accelerated measurement"
+    printf '  note %s\n' "${accel[*]}"
+else
+    bad "accelerator files installed in zx\\ (${accel[*]}): the run would be the accelerated measurement (~4.7 % faster at the same picture), not the engine alone - remove them, or declare it with ZX_MEASURE_ACCELERATOR=1"
+fi
+
 # 5. A reviewer pass over the exact launcher that is armed. The stamp is the
 #    launcher's hash plus run.rs's, written only after a review; any edit
 #    invalidates it, so "I armed it without a pass" cannot happen silently.
