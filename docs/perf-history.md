@@ -76,6 +76,8 @@ a row in one and not the other is a bug.
 
 | 2026-12-13 | larp main 49df53a | S/1080p/quality/30/fg0 (720p scene) | 47.5 | 21.1 | 52.2 | 55.1 | 7451 | 5.9 | 0.1 | 0.3 | 0.1 | 0.0 | 4-day upstream sync: BCPack AVX2 decode, dstorage lengths, prompt live switching |
 
+| 2026-12-14 | 2026.12.14.01 | Series S, 1080p, DLSS quality, 30 cap, FG off | 46.0 | 21.7 | 51.6 | 56.8 | 7217 | 5.6 | 0.1 | 0.3 | 0.1 | 0.1 | staged views retired when their object is invalidated (the destroyed-descriptor fix); parity with the review-pass build, not a gain |
+
 <!-- rows added by scripts/zx-perf-log.py go above this line -->
 
 ## JSON mirror
@@ -91,6 +93,7 @@ a row in one and not the other is a bug.
   {"date": "2026-12-08", "build": "larp promoted", "config": "S/1080p/quality/30/fg0", "median_ms": 55.5, "fps": 18.0, "p90_ms": 63.7, "p99_ms": 69.8, "draws": 6738, "prep_ms": 7.4, "copies_ms": 0.1, "copies_mb": 0.3, "copyback_ms": 0.1, "gpu_ms": 1.1},
   {"date": "2026-12-09", "build": "larp 9b3d8db", "config": "S/1080p/quality/30/fg0", "median_ms": 55.0, "fps": 18.2, "p90_ms": 61.3, "p99_ms": 65.2, "draws": 7077, "prep_ms": 7.4, "copies_ms": 0.1, "copies_mb": 0.3, "copyback_ms": 0.1, "gpu_ms": 0.4},
   {"date": "2026-12-09", "build": "larp v1.3.0", "config": "S/1080p/quality/30/fg0", "median_ms": 54.5, "fps": 18.3, "p90_ms": 60.1, "p99_ms": 67.6, "draws": 6816, "prep_ms": 6.8, "copies_ms": 0.1, "copies_mb": 0.3, "copyback_ms": 0.1, "gpu_ms": 0.2},
-  {"date": "2026-12-13", "build": "larp main 49df53a", "config": "S/1080p/quality/30/fg0", "median_ms": 47.5, "fps": 21.1, "p90_ms": 52.2, "p99_ms": 55.1, "draws": 7451, "prep_ms": 5.9, "copies_ms": 0.1, "copies_mb": 0.3, "copyback_ms": 0.1, "gpu_ms": 0.0}
+  {"date": "2026-12-13", "build": "larp main 49df53a", "config": "S/1080p/quality/30/fg0", "median_ms": 47.5, "fps": 21.1, "p90_ms": 52.2, "p99_ms": 55.1, "draws": 7451, "prep_ms": 5.9, "copies_ms": 0.1, "copies_mb": 0.3, "copyback_ms": 0.1, "gpu_ms": 0.0},
+  {"date": "2026-12-14", "build": "2026.12.14.01", "config": "Series S, 1080p, DLSS quality, 30 cap, FG off", "median_ms": 46.0, "fps": 21.7, "p90_ms": 51.6, "p99_ms": 56.8, "draws": 7217, "prep_ms": 5.6, "copies_ms": 0.1, "copies_mb": 0.3, "copyback_ms": 0.1, "gpu_ms": 0.1}
 ]
 ```
