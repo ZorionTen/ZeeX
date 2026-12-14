@@ -37,8 +37,10 @@
 //! a count that only grows, until its submission has run or it is reset or
 //! dropped (`crate::draw`'s `State`: the title's list, with every host list
 //! it was cut into). A staged view ends in one of these ways, which are all
-//! there are: a kept view of a table's entry let go or replaced in its
-//! entry ([`sweep`], a making); a view kept by address taken out of its map
+//! there are: a kept view of a table's entry ended in its entry and let go
+//! ([`sweep`], a making, the release of its resource ([`forgot`]), a change
+//! of its range ([`changed`]), what it views leaving ([`left`])); a view kept
+//! by address taken out of its map
 //! (a change met it, [`sweep`]); a view made at a bind that a change met
 //! while it was made (it was never put where another finds it); a set of
 //! views of per-frame memory let go by its thread ([`FrameSet`]). Each first
@@ -608,9 +610,16 @@ pub(crate) fn changed(start: u64, end: u64) {
         }
         log.push_back((seq, start, end));
     }
-    // The kept views whose range it meets: their entries answer no more.
+    // The kept views whose range it meets: their entries answer no more, and
+    // the views they showed end with them, not at the next [`sweep`] (#4810:
+    // the sweep may be held back for seconds under load, and until it runs
+    // the view holds its host resource, so the host cannot destroy an object
+    // a staged slot still shows). Their entries are taken here, out of the
+    // indexes, and ended after the look below.
     // (After the count: a making that does not find this here sees it in
     // the log, [`take_kept`].)
+    // The entries it met, each with whether it is of [`PLACED_TABLE`].
+    let mut met: Vec<(u32, bool)> = Vec::new();
     if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
             if let Some(e) = entry_made(i) {
@@ -618,6 +627,7 @@ pub(crate) fn changed(start: u64, end: u64) {
                 if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
                     moved_now();
                     count(N::Cleared);
+                    met.push((i, false));
                 }
             }
         });
@@ -632,12 +642,34 @@ pub(crate) fn changed(start: u64, end: u64) {
                 if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
                     moved_now();
                     count(N::Cleared);
+                    met.push((i, true));
                 }
             }
         });
         count_n(N::LookedPlaced, looked);
         count_n(N::Searched, searched);
     }
+    // Ended here, after the indexes' locks are let go: a making holds its
+    // entry's lock while it finds a copy, and this runs with the copies'
+    // table locked, so waiting for an entry's lock here could close a cycle.
+    // A making that has one is told the change where it looks at its own
+    // making again ([`take_kept`], [`take_entry`]), and ends the view it
+    // made; one made and left is [`sweep`]'s.
+    let mut ended: Vec<Ended> = Vec::new();
+    for (i, placed) in met {
+        let (table, ranged) = if placed { (&PLACED_TABLE, &RANGED_ENTRIES) } else { (&TABLE, &RANGED) };
+        let Some(e) = table.made(i) else { continue };
+        // A making that began after the change has answered the entry again
+        // with the view it made: that one is current, and the view it
+        // replaced is the one it ended.
+        if e.key.load(Acquire) != 0 {
+            continue;
+        }
+        // (Busy: a making has it, as above.)
+        let Ok(mut held) = e.kept.try_lock() else { continue };
+        ended.extend(retire_entry(e, &mut held, i, ranged));
+    }
+    retire_all(ended);
     // The views kept by address whose range it meets: said on the view,
     // which answers no more ([`take_placed`] makes it again at its next
     // use), and counted after, as a cleared key is: a list whose word names
@@ -1040,32 +1072,55 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 /// What lay in `[start, end)` lies there no more (`crate::texevents`: the
 /// registry's entries there removed, a mip handle released;
 /// `crate::pieces`: a piece released): the entries of [`PLACED_TABLE`]
-/// given out for views that begin there end. Their numbers are given
-/// out again at another generation, so a record that still carries one
-/// finds it ended and names its view by its words ([`take_placed`]). Takes
-/// no lock a making holds: the view an entry holds goes at the next
-/// [`sweep`], or when the entry's next view is made.
+/// given out for views that begin there end, and the views they showed end
+/// with them, not at the next [`sweep`] (#4810: the host must not destroy an
+/// object a staged slot still shows). Their numbers are given out again at
+/// another generation, so a record that still carries one finds it ended
+/// and names its view by its words ([`take_placed`]). Takes no lock a making
+/// holds beyond the entry's, which it takes without a wait: a making that
+/// has it looks at the generation again before it stores its view
+/// ([`take_entry`]), and what a making keeps is [`sweep`]'s where it meets
+/// nothing.
 pub(crate) fn left(start: u64, end: u64) {
-    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(named) = named.as_mut() else { return };
-    let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
-    for place in places {
-        for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
-            named.by_record.remove(&key);
-            if let Some(e) = PLACED_TABLE.made(i) {
-                // The generation first: a making that stores its view after
-                // this looks at it again and clears what it stored
-                // ([`take_entry`]).
-                let generation = e.generation.load(Acquire);
-                e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
-                if e.key.swap(0, AcqRel) != 0 {
-                    moved_now();
+    let mut ended: Vec<Ended> = Vec::new();
+    {
+        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(named) = named.as_mut() else { return };
+        let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
+        for place in places {
+            for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
+                named.by_record.remove(&key);
+                if let Some(e) = PLACED_TABLE.made(i) {
+                    // The generation first: a making that stores its view after
+                    // this looks at it again and clears what it stored
+                    // ([`take_entry`]).
+                    let generation = e.generation.load(Acquire);
+                    e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
+                    if e.key.swap(0, AcqRel) != 0 {
+                        moved_now();
+                        // A placed texture's view (`crate::texevents`) or a
+                        // piece's: ended now, from the entry. Tried, not waited
+                        // for: this runs inside [`NAMED`], and a making holds an
+                        // entry's lock while it looks places up ([`take_entry`]).
+                        // Nothing that holds an entry's lock reaches for `NAMED`,
+                        // so this cannot close a cycle; the retirement itself is
+                        // deferred to after every lock here is let go.
+                        if let Ok(mut held) = e.kept.try_lock()
+                            && let Some(view) = retire_entry(e, &mut held, i, &RANGED_ENTRIES)
+                        {
+                            ended.push(view);
+                        }
+                    }
                 }
+                named.free.push(i);
+                count(N::NamedEnded);
             }
-            named.free.push(i);
-            count(N::NamedEnded);
         }
     }
+    // (After the registry's and the table's locks: retiring may let go of the
+    // last reference to a staged slot and to its host resource, and that
+    // gives the slot back and lets the object go.)
+    retire_all(ended);
 }
 
 /// The kept views of placed memory, in [`SHARDS`] maps by the record's
@@ -1548,9 +1603,13 @@ fn take_kept(i: u32, generation: u32) -> Got {
         retire(Ended::Kept(old));
     }
     // Its resource released while it was made (`forgot` found its key
-    // not yet there): forgotten here.
-    if view_at(i, generation).is_none() && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
-        moved_now();
+    // not yet there): forgotten here, its view ended with its key, so the
+    // resource is let go in this bind's path and not at a later `sweep`
+    // (#4810).
+    if view_at(i, generation).is_none()
+        && let Some(ended) = forgotten_while_made(e, i, &RANGED, new)
+    {
+        retire(ended);
     }
     Got::Staged(Taken::kept(&kept, Found::Table, true))
 }
@@ -1628,11 +1687,32 @@ fn take_entry(r: &Record, make: bool) -> Got {
         retire(Ended::Kept(old));
     }
     // The entry ended while its view was made ([`left`] found its key not
-    // yet there): forgotten here.
-    if e.generation.load(Acquire) != generation && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
-        moved_now();
+    // yet there): forgotten here, its view ended with its key, as
+    // [`take_kept`] ends one whose resource was released while it was made.
+    if e.generation.load(Acquire) != generation
+        && let Some(ended) = forgotten_while_made(e, i, &RANGED_ENTRIES, new)
+    {
+        retire(ended);
     }
     Got::Staged(Taken::kept(&kept, Found::Table, true))
+}
+
+/// The entry whose resource was released while the view it was made of was
+/// being made, and which was stored under key `new` after the release found
+/// its key not yet there (a `making`'s own look, [`take_kept`],
+/// [`take_entry`]): its key cleared (a bind finds it answers no more),
+/// counted as moved, and its view ended with it, for the caller to
+/// [`retire`] — the release has to let go of the view's host resource in its
+/// own path, or the host may destroy the object while a staged slot still
+/// shows it (#4810). `None` if the key no longer is `new`: another way an
+/// entry ends met it first, and ended its view.
+fn forgotten_while_made(e: &Entry, i: u32, ranged: &Mutex<Option<Ranged<u32, u32>>>, new: u64) -> Option<Ended> {
+    if e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_err() {
+        return None;
+    }
+    moved_now();
+    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    retire_entry(e, &mut held, i, ranged)
 }
 
 /// Whether `view` is one the list makes itself ([`Got::Other`]).
@@ -2082,6 +2162,33 @@ impl Mine {
     }
 }
 
+/// The kept view entry `e` holds, ended now that nothing answers for it (the
+/// caller cleared its key, [`Entry::key`]): its place cleared first, so a
+/// bind with no lock finds no view where the key it read answered, its place
+/// in the ranged index (`i`) let go with it, and the view handed back for
+/// the caller to [`retire`] once it has let go of every lock — the slot and
+/// the host resource go only then, and only once no live list could still be
+/// reading it (the module notes, "The order of lists"). `held` is the
+/// entry's lock, taken by the caller, so an entry ends once: `None` when it
+/// holds no view (a making has replaced or taken it, or it ended already),
+/// which is why two of the ways an entry ends ([`changed`], say, and then
+/// [`forgot`]) end nothing the second time.
+fn retire_entry(
+    e: &Entry,
+    held: &mut Option<Arc<Kept>>,
+    i: u32,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+) -> Option<Ended> {
+    e.view.store(std::ptr::null_mut(), Release);
+    let kept = held.take()?;
+    if kept.range.is_some()
+        && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        ranged.remove(i);
+    }
+    Some(Ended::Kept(kept))
+}
+
 /// The kept view of table entry `i`, retired now because the title
 /// released the resource it answers for `generation`: its key cleared
 /// first (a bind finds it answers no more), its place cleared with it,
@@ -2090,7 +2197,8 @@ impl Mine {
 /// it, the module notes "The order of lists"). `None` if `generation` no
 /// longer answers (a later generation's making already replaced or is
 /// replacing it, which retires this one on its own path), or the entry
-/// holds no view to retire (already let go by [`sweep`]).
+/// holds no view to retire (already let go by [`sweep`], [`changed`] or
+/// another [`forgot`]).
 fn forgot_in(table: &Table, ranged: &Mutex<Option<Ranged<u32, u32>>>, i: u32, generation: u32) -> Option<Ended> {
     let e = table.made(i)?;
     let key = e.key.load(Acquire);
@@ -2100,14 +2208,7 @@ fn forgot_in(table: &Table, ranged: &Mutex<Option<Ranged<u32, u32>>>, i: u32, ge
     moved_now();
     count(N::Cleared);
     let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
-    e.view.store(std::ptr::null_mut(), Release);
-    let kept = held.take()?;
-    if kept.range.is_some()
-        && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-    {
-        ranged.remove(i);
-    }
-    Some(Ended::Kept(kept))
+    retire_entry(e, &mut held, i, ranged)
 }
 
 /// The title released the resource table entry `i` answers for at
@@ -2881,6 +2982,116 @@ mod tests {
         // racing second call must not panic or retire another entry's
         // view).
         assert!(forgot_in(&table, &ranged, idx, generation).is_none());
+    }
+
+    /// Whether the ranged index `ranged` has nothing for entry `i`.
+    fn unindexed(ranged: &Mutex<Option<Ranged<u32, u32>>>, i: u32) -> bool {
+        ranged.lock().unwrap().as_ref().is_none_or(|r| !r.by_id.contains_key(&i))
+    }
+
+    #[test]
+    fn changed_retires_the_kept_view_of_a_ranged_entry_at_once() {
+        // An entry of the real table at an index, and a range, no other test
+        // makes: `changed` is told of the real table and its index.
+        let idx = 0x003F_F00Bu32;
+        // The generation `put_entry` writes into the ranged index, and the
+        // one the entry's key answers.
+        let generation = 1u32;
+        // As `put_kept` encodes it (`fake_kept`'s slot is 0).
+        let key_val = u64::from(generation) << 32;
+        let range = (0x7F01_0000_1000, 0x7F01_0000_1100);
+        init_page(&TABLE, idx as usize / PAGE);
+        put_entry(&TABLE, &RANGED, idx, 10, key_val, Some(range));
+        let e = TABLE.made(idx).expect("page just initialized");
+        let kept = e.kept.lock().unwrap().clone().expect("put_entry left a view");
+        // Two references: the entry's, and this test's, which tells when the
+        // view itself goes (its slot and its host resource go with it).
+        assert_eq!(Arc::strong_count(&kept), 2);
+
+        // The host copy the view reads is another from now on: the entry
+        // answers no more and its view ends with it, in this call — not at
+        // the next `sweep`, which no test runs and a loaded title may hold
+        // back for seconds (`#4810`: the host destroyed an object while a
+        // staged slot still showed it).
+        changed(range.0, range.1);
+
+        assert_eq!(e.key.load(Acquire), 0, "a bind must find it answers no more");
+        assert!(e.view.load(Acquire).is_null(), "a bind with no lock must find no view either");
+        assert!(
+            e.kept.lock().unwrap().is_none(),
+            "the kept view (and the host's reference beside it) must be gone"
+        );
+        assert!(unindexed(&RANGED, idx), "its range must be out of the index too");
+        assert_eq!(
+            Arc::strong_count(&kept),
+            1,
+            "the view itself must be let go now, not held by the entry until `sweep` visits it"
+        );
+    }
+
+    #[test]
+    fn left_retires_the_kept_view_of_a_placed_entry_at_once() {
+        // A view of a placed texture's memory, as the title's write of one
+        // gives it an entry of the table of placed memory ([`named`]), at an
+        // address no other test uses.
+        let place = 0x7F02_0000_2000u64;
+        let record = u64::from(1u32) << 32 | u64::from(0x2Bu32);
+        let (i, generation) = named(record, place).expect("the table has a free entry");
+        // As `put_kept` encodes it for an entry of [`PLACED_TABLE`].
+        let key_val = u64::from(generation) << 32;
+        put_entry(&PLACED_TABLE, &RANGED_ENTRIES, i, 10, key_val, Some((place, place + 1)));
+        let e = PLACED_TABLE.made(i).expect("named made its entry");
+        let kept = e.kept.lock().unwrap().clone().expect("put_entry left a view");
+        assert_eq!(Arc::strong_count(&kept), 2);
+
+        // What lay there lies there no more (`crate::texevents`): the entry
+        // ends, and the view it showed ends with it, in this call — a view
+        // of a placed texture outlived its object until `sweep` before
+        // `#4810`, which is most of what the layers reported.
+        left(place, place + 1);
+
+        assert_eq!(e.key.load(Acquire), 0, "a bind must find it answers no more");
+        assert!(e.view.load(Acquire).is_null(), "a bind with no lock must find no view either");
+        assert!(e.kept.lock().unwrap().is_none(), "the kept view (and the resource reference beside it) must be gone");
+        assert!(unindexed(&RANGED_ENTRIES, i), "its range must be out of the index too");
+        assert_eq!(Arc::strong_count(&kept), 1, "the view itself must be let go now, not at the next `sweep`");
+        // Its number is given out again at another generation: a record that
+        // still carries it finds it ended and names its view by its words.
+        assert_ne!(e.generation.load(Acquire), generation);
+    }
+
+    #[test]
+    fn a_view_whose_resource_left_while_it_was_made_is_retired_not_leaked() {
+        // The race both makings end on ([`take_kept`], [`take_entry`]): the
+        // release found the entry's key not yet there, the making stored its
+        // view after it. The key it stored, as `put_kept` encodes it.
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let idx = 13u32;
+        let generation = 7u32;
+        let new = u64::from(generation) << 32;
+        init_page(&table, idx as usize / PAGE);
+        put_entry(&table, &ranged, idx, 10, new, Some((0x3000, 0x3100)));
+        let e = table.made(idx).expect("page just initialized");
+        let kept = e.kept.lock().unwrap().clone().expect("put_entry left a view");
+        assert_eq!(Arc::strong_count(&kept), 2);
+
+        // The view made answered for its resource no more: it ends here, in
+        // the bind's own path, the entry's reference to its host resource
+        // let go with it.
+        let ended = forgotten_while_made(e, idx, &ranged, new).expect("the key is the one it stored");
+        assert!(matches!(ended, Ended::Kept(_)));
+        assert_eq!(e.key.load(Acquire), 0, "a bind must find it answers no more");
+        assert!(e.view.load(Acquire).is_null(), "a bind with no lock must find no view either");
+        assert!(e.kept.lock().unwrap().is_none(), "the kept view must be out of the entry");
+        assert!(unindexed(&ranged, idx), "its range must be out of the index too");
+        assert_eq!(Arc::strong_count(&kept), 2, "the caller holds the view it made until it retires it");
+        drop(ended);
+        assert_eq!(Arc::strong_count(&kept), 1, "the view itself must be let go, not leaked");
+
+        // Another way an entry ends met it first (its key is no longer the
+        // one the making stored): nothing to end, and nothing panics.
+        assert!(forgotten_while_made(e, idx, &ranged, new).is_none());
     }
 
     #[test]

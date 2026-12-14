@@ -614,6 +614,40 @@ mod effects_tests {
         assert!(found.is_empty());
     }
 
+    /// Runs `work` with the system's error dialogs off for this thread, and
+    /// puts the mode it had back after, even on panic.
+    ///
+    /// A hard loader error (a file that is no library among them) raises the
+    /// system's "Bad Image" dialog unless the thread says not to, and that
+    /// dialog waits on a click, so the test would hang until someone walked
+    /// over to the machine. A test must never put one on the user's screen:
+    /// anything that hands the loader a file it knows will fail runs here.
+    fn without_error_dialogs<T>(work: impl FnOnce() -> T) -> T {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode,
+        };
+        /// Puts back the mode the thread had before the call.
+        struct Restore(u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: the mode read before, and nowhere to write the one it
+                // replaces (none is wanted).
+                unsafe { SetThreadErrorMode(self.0, std::ptr::null_mut()) };
+            }
+        }
+        let mut previous = 0;
+        // SAFETY: the mode to set, and somewhere for the mode it replaces.
+        let set = unsafe {
+            SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &mut previous)
+        };
+        // Without the call there is no mode to restore: the dialogs stay as
+        // they are, and the closure still runs.
+        let restore = (set != 0).then_some(Restore(previous));
+        let got = work();
+        drop(restore);
+        got
+    }
+
     /// A file that is no library fails to load, and the failure carries the
     /// system's code for it, which the warning prints.
     #[test]
@@ -624,7 +658,7 @@ mod effects_tests {
         std::fs::create_dir_all(&folder).expect("the folder");
         let path = folder.join(EFFECTS[0]);
         std::fs::write(&path, b"not a library").expect("a file that is no library");
-        let got = load_library(&path.display().to_string());
+        let got = without_error_dialogs(|| load_library(&path.display().to_string()));
         std::fs::remove_dir_all(&folder).expect("the folder removed");
         assert_eq!(got, Err(ERROR_BAD_EXE_FORMAT));
     }
