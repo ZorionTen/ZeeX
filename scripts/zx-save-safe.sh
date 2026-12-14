@@ -20,6 +20,11 @@
 # two invocations cannot pick the same snapshot name, and a save cannot certify a
 # tree a restore is still writing. A second writer refuses at once instead of
 # waiting, so a launcher never hangs behind a stuck copy.
+#
+# The lock is a directory, not a flock: the ZeeX launcher writes the same store and
+# its runtime has no flock, so both tools agree on one rule - `mkdir` succeeds or
+# the lock is held - and a `pid` file inside names the holder. A lock older than
+# ten minutes is stale (its writer died) and is broken, with a line saying so.
 set -euo pipefail
 
 # The live data (saves, settings, logs) is larp's: %LOCALAPPDATA%\larp\data, the
@@ -95,13 +100,41 @@ need_distinct() {
 # One writer at a time, across the running check, the copy, the manifest and the
 # rename. Without it two saves in the same minute pick one name and the second
 # `mv` lands inside the first's finished snapshot, silently mutating it.
+#
+# A directory, because the ZeeX launcher shares this store and has no flock: the
+# lock is held while <store>/.lock exists, and `pid` inside it names the writer.
+# Ten minutes without a release means the writer died; that lock is broken and the
+# line says so, because a stale lock would otherwise block every later run.
+LOCK_DIR=""
+cleanup() {
+    rm -rf "$SAFE/.incoming-$$"
+    if [ -n "${stage:-}" ]; then rm -rf "$stage"; fi
+    if [ -n "${LOCK_DIR:-}" ]; then rm -rf "$LOCK_DIR"; fi
+}
+
 lock_store() {
+    local lock="$SAFE/.lock" age holder
     mkdir -p "$SAFE"
-    exec 9>"$SAFE/.lock"
-    flock -n 9 || {
-        echo "zx-save-safe: another save or restore holds $SAFE/.lock - refusing to run a second writer" >&2
-        exit 1
-    }
+    if mkdir "$lock" 2>/dev/null; then
+        printf '%s\n' "$$" > "$lock/pid"
+        LOCK_DIR=$lock
+        trap cleanup EXIT
+        return 0
+    fi
+    age=$(( $(date +%s) - $(stat -c %Y "$lock" 2>/dev/null || date +%s) ))
+    if [ "$age" -gt 600 ]; then
+        holder=$(cat "$lock/pid" 2>/dev/null || true)
+        rm -rf "$lock"
+        if mkdir "$lock" 2>/dev/null; then
+            printf '%s\n' "$$" > "$lock/pid"
+            LOCK_DIR=$lock
+            trap cleanup EXIT
+            echo "zx-save-safe: broke a stale lock at $lock (${age}s old${holder:+, pid $holder})" >&2
+            return 0
+        fi
+    fi
+    echo "zx-save-safe: another save or restore holds $lock - refusing to run a second writer" >&2
+    exit 1
 }
 
 # The manifest is not counted or hashed: it is written last and cannot hash
@@ -127,23 +160,33 @@ write_manifest() {
 # `restore` refuses it. Restoring a corrupt snapshot is worse than restoring
 # nothing, so every listed hash is checked before anything is written.
 verify_snapshot() {
-    local dir=$1 mf="$1/manifest.txt" src stamp n b hashed line hash rel got
+    local dir=$1 mf="$1/manifest.txt" src stamp n b scope hashed line hash rel got
     [ -d "$dir" ] || { echo "no snapshot at $dir"; return 1; }
     [ -f "$mf" ] || { echo "no manifest.txt - not a finished snapshot"; return 1; }
     src=$(sed -n 's/^source: //p' "$mf")
     stamp=$(sed -n 's/^created: //p' "$mf")
     n=$(sed -n 's/^files: //p' "$mf")
     b=$(sed -n 's/^bytes: //p' "$mf")
+    scope=$(sed -n 's/^scope: //p' "$mf")
     hashed=$(grep -c '^[0-9a-f]\{64\}  ' "$mf" || true)
     { [ -n "$src" ] && [ -n "$stamp" ] && [ -n "$n" ] && [ -n "$b" ]; } ||
         { echo "manifest.txt has no source/created/files/bytes header"; return 1; }
+    # The launcher writes per-container snapshots and tags them with a scope line;
+    # this script writes whole trees and has none. Any other scope is a manifest
+    # this script does not understand, so it is refused rather than half-read.
+    if [ -n "$scope" ]; then
+        case $scope in
+            container=?*) ;;
+            *) echo "manifest has a scope this script does not know: $scope"; return 1 ;;
+        esac
+    fi
     [ "$hashed" -eq "$n" ] || { echo "manifest says $n files but lists $hashed hashes"; return 1; }
     [ "$(files "$dir")" -eq "$n" ] ||
         { echo "manifest says $n files, the snapshot holds $(files "$dir")"; return 1; }
     [ "$(bytes "$dir")" -eq "$b" ] ||
         { echo "manifest says $b bytes, the snapshot holds $(bytes "$dir")"; return 1; }
     while IFS= read -r line; do
-        case $line in source:*|created:*|files:*|bytes:*|'') continue ;; esac
+        case $line in source:*|created:*|files:*|bytes:*|scope:*|'') continue ;; esac
         hash=${line%%  *}
         rel=${line#*  }
         # The manifest is plain text in the store; a hand-edited or corrupted one
@@ -161,6 +204,11 @@ verify_snapshot() {
         [ "$got" = "$hash" ] || { echo "hash differs: $rel"; return 1; }
     done < "$mf"
     return 0
+}
+
+# The scope a launcher snapshot carries (empty for this script's whole-tree ones).
+snapshot_scope() {
+    sed -n 's/^scope: container=//p' "$1/manifest.txt" 2>/dev/null | head -1
 }
 
 # Oldest first, newest last: creation time decides, the name only breaks ties,
@@ -214,7 +262,6 @@ save)
         echo "zx-save-safe: no slot directory under $SAVES - refusing to snapshot a flattened tree" >&2
         exit 1
     fi
-    trap 'rm -rf "$SAFE/.incoming-$$"' EXIT
     name=$(make_snapshot)
     echo "zx-save-safe: saved $name ($(files "$SAFE/$name") files, $(du -sh "$SAFE/$name" | cut -f1)) into $SAFE"
     ;;
@@ -232,8 +279,14 @@ restore)
     fi
     reason=$(verify_snapshot "$SAFE/$name") ||
         { echo "zx-save-safe: $name is invalid ($reason) - refusing to restore it" >&2; exit 1; }
+    # A per-container snapshot holds one container out of the tree. Restoring it
+    # over the whole tree would wipe every other container, so this script does
+    # not do it: the launcher restores those, in the slot they came from.
+    if [ -n "$(snapshot_scope "$SAFE/$name")" ]; then
+        echo "zx-save-safe: $name is a per-container snapshot - the ZeeX launcher restores those; this script restores whole trees only" >&2
+        exit 1
+    fi
     stage=""
-    trap 'rm -rf "$SAFE/.incoming-$$" "$stage"' EXIT
     if [ -d "$SAVES" ]; then
         pre=$(make_snapshot "$name-prerestore")
         echo "zx-save-safe: pre-restore copy $pre ($(files "$SAFE/$pre") files) - restore it to undo this"
@@ -308,6 +361,8 @@ list)
         mark=""
         [ "$n" = "$newest" ] && mark=" (latest)"
         case $n in *-prerestore*) mark="$mark (pre-restore copy)" ;; esac
+        # A launcher snapshot holds one container and is not this script's to restore.
+        if [ -n "$(snapshot_scope "$d")" ]; then mark="$mark (one container, the launcher restores it)"; fi
         if reason=$(verify_snapshot "$d"); then
             echo "zx-save-safe: $n  $when  $(sed -n 's/^files: //p' "$d/manifest.txt") files  $(du -sh "$d" | cut -f1)$mark"
         else
@@ -330,6 +385,9 @@ status)
         fi
         if [ ! -d "$SAVES" ]; then
             echo "zx-save-safe: live $SAVES is missing"
+        elif [ -n "$(snapshot_scope "$snap")" ]; then
+            # One container against the whole tree: a path diff would say nothing.
+            echo "zx-save-safe: latest is one container ($(snapshot_scope "$snap")) - the launcher restores it"
         else
             # By content: the manifest exists only in the store, and the two
             # roots' own times always differ.
