@@ -63,6 +63,7 @@ this home; the launchers set no home variable. The golden saves are still under
 | what | path |
 |---|---|
 | golden save tree (bench mirrors it) | `%LOCALAPPDATA%\victory\save-golden` |
+| the player's own snapshots (owner only) | `%LOCALAPPDATA%\victory\save-safe\<UTC timestamp>\` |
 | its backup before the 2026-12-06 capture | `...\victory\save-golden.prev-20261206` |
 | the old victory home (pre-rebase) | `%LOCALAPPDATA%\victory` — still holds the golden saves, the prompt atlas and the DLSS models the launcher names |
 | bench picture (gate compares it) | `/mnt/d/Projects/ZeeX/scripts/zx-bench-picture.txt` |
@@ -92,6 +93,7 @@ this home; the launchers set no home variable. The golden saves are still under
 | log miner (all metrics) | `/mnt/d/Projects/ZeeX/scripts/zx-perf-mine.sh` |
 | one-lap A/B harness | `/mnt/d/Projects/ZeeX/scripts/zx-ab.sh <candidate>` |
 | golden save capture/restore | `/mnt/d/Projects/ZeeX/scripts/zx-save-reset.sh capture\|restore` |
+| the player's own save snapshots | `/mnt/d/Projects/ZeeX/scripts/zx-save-safe.sh save\|restore [name]\|list\|status` |
 | shader diff helper | `/mnt/d/Projects/ZeeX/scripts/zx-shader-diff.sh` |
 | shader parts | `/mnt/d/Projects/ZeeX/tools/zx_shader_parts.py` |
 | launcher build | `/mnt/d/Projects/ZeeX-Launcher/package.json` (`npm run dist`) |

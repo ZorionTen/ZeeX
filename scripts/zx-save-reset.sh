@@ -12,6 +12,9 @@
 # calls `restore` itself, so nothing has to be remembered.
 #
 # Never touches anything outside <LARP_HOME>/data/<profile>/saves.
+#
+# The golden tree and this script are for bench resets only: the player's own
+# snapshots live in save-safe (zx-save-safe.sh) and are never touched here.
 set -euo pipefail
 
 # The live data (saves, settings, logs) is larp's: %LOCALAPPDATA%\larp\data, the

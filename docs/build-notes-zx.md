@@ -603,6 +603,23 @@ merged one and lists the shaders whose output differs. That names the faulty
 lowering without a single run — reverting whole translator commits is dead
 (each revert made the driver's compiler hang on 28-47 compute pipelines).
 
+### Saves the owner keeps: `save-safe` (2026-12-14)
+
+Mirroring the golden tree at every start is right for benchmarking and fatal for
+playing: the run overwrites the live tree, so a session of the real game loses
+its progress. `scripts/zx-save-safe.sh save` therefore copies the live saves to
+`%LOCALAPPDATA%\victory\save-safe\<UTC timestamp>\`, `restore [name|latest]`
+puts one back, and `list`/`status` show what is stored and whether the live tree
+still matches the newest snapshot.
+
+The store is the owner's: `save` and `restore` are its only writers, and only
+when he asks for it. The bench harness, the launchers and `ZZZ` neither read nor
+write it, and it never touches `save-golden*`. A snapshot is finished only when
+its `manifest.txt` (source, timestamp, file count, bytes, per-file `sha256`) is
+written last, so a half-written one never appears; `restore` refuses a snapshot
+whose manifest or hashes do not check out, and first keeps a
+`<timestamp>-prerestore` copy of the live tree, so a restore can itself be undone.
+
 ### The copy wall is re-copies, not first copies (run 20261202-132044)
 
 `VICTORY_COPY_CLASS=1`, diagnostics build, same fixed start:

@@ -172,7 +172,7 @@ running=$("$TASKLIST" /FO CSV 2>/dev/null | grep -icE '"(ZX|ZX-[a-z0-9-]+)\.exe"
 # 4. The saves are the frozen tree, so the run starts at the same spot.
 if [ -d "$VICTORY/save-golden" ]; then
     g=$(find "$VICTORY/save-golden" -type f | wc -l)
-    l=$(find "$LARP_HOME/data" -path '*saves*' -type f 2>/dev/null | wc -l)
+    l=$(find "$LARP_HOME/data" -path '*/saves/*' -type f 2>/dev/null | wc -l)
     ok "golden saves: $g files (live: $l, mirrored at launch)"
     find "$VICTORY/save-golden" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | grep -q . ||
         bad "golden has no slot directory: capture would restore a flattened tree"
