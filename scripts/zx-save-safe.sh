@@ -121,10 +121,33 @@ lock_store() {
         trap cleanup EXIT
         return 0
     fi
+    # A file (or a symlink, never followed) at .lock is the old flock-based tool's
+    # lock: it cannot belong to a live writer of the mkdir scheme, so break it at
+    # once instead of waiting ten minutes.
+    if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -d "$lock" ]; }; then
+        rm -f "$lock"
+        if mkdir "$lock" 2>/dev/null; then
+            printf '%s\n' "$$" > "$lock/pid"
+            LOCK_DIR=$lock
+            trap cleanup EXIT
+            echo "zx-save-safe: broke a legacy lock file at $lock" >&2
+            return 0
+        fi
+        echo "zx-save-safe: another save or restore holds $lock - refusing to run a second writer" >&2
+        exit 1
+    fi
+    # The directory's age is read on its own: a missing pid file must never make
+    # an old lock look fresh. Only a real directory reaches here.
     age=$(( $(date +%s) - $(stat -c %Y "$lock" 2>/dev/null || date +%s) ))
     if [ "$age" -gt 600 ]; then
-        holder=$(cat "$lock/pid" 2>/dev/null || true)
-        rm -rf "$lock"
+        holder=$(tr -d '[:space:]' 2>/dev/null < "$lock/pid" || true)
+        # A readable pid that is still alive keeps its lock, however old it is.
+        if [ -n "$holder" ] && [[ $holder =~ ^[0-9]+$ ]] && [ "$holder" -gt 0 ] &&
+            kill -0 "$holder" 2>/dev/null; then
+            echo "zx-save-safe: another save or restore is running (pid $holder) - refusing to run a second writer" >&2
+            exit 1
+        fi
+        if [ -d "$lock" ] && [ ! -L "$lock" ]; then rm -rf "$lock"; else rm -f "$lock"; fi
         if mkdir "$lock" 2>/dev/null; then
             printf '%s\n' "$$" > "$lock/pid"
             LOCK_DIR=$lock
