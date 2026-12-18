@@ -105,6 +105,33 @@ pub fn pipelines_dir(cache_dir: &Path) -> PathBuf {
 /// The crash marker's file name in the cache.
 const MARKER_FILE: &str = "safe-mode.marker";
 
+/// Console control event codes that mean a person is closing or logging off
+/// the console the run was started from, or the system is shutting down.
+const CTRL_C_EVENT: u32 = 0;
+const CTRL_BREAK_EVENT: u32 = 1;
+const CTRL_CLOSE_EVENT: u32 = 2;
+const CTRL_LOGOFF_EVENT: u32 = 5;
+const CTRL_SHUTDOWN_EVENT: u32 = 6;
+
+/// Whether `ctrl_type` is a console control event that should clear the crash
+/// marker before Windows ends the process.
+pub fn console_event_marker_action(ctrl_type: u32) -> bool {
+    matches!(
+        ctrl_type,
+        CTRL_C_EVENT
+            | CTRL_BREAK_EVENT
+            | CTRL_CLOSE_EVENT
+            | CTRL_LOGOFF_EVENT
+            | CTRL_SHUTDOWN_EVENT
+    )
+}
+
+/// The marker path the console control handler removes. Set once when an
+/// executing run arms its marker; the handler only reads it (lock-free after
+/// the first set) and calls `remove_file`.
+#[cfg(windows)]
+static CONSOLE_MARKER_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// The identity of the executable a crash marker belongs to: its path, size
 /// and modification time. An update that changes any of them makes an older
 /// marker stale, so a fixed title is not forced into Safe Mode by a marker
@@ -248,6 +275,11 @@ impl CrashMarker {
         use larp_hle::modules::lifecycle;
 
         self.arm();
+        #[cfg(windows)]
+        {
+            let _ = CONSOLE_MARKER_PATH.set(self.path.clone());
+            install_console_ctrl_handler();
+        }
         let marker = self.clone();
         lifecycle::on_orderly_shutdown(Box::new(move || marker.clear()));
         larp_gpu::pipeline::on_preload_exit(lifecycle::run_orderly_shutdown_hooks);
@@ -267,6 +299,58 @@ impl CrashMarker {
             ),
         }
     }
+}
+
+/// Installs [`console_ctrl_handler`] once for the process.
+#[cfg(windows)]
+fn install_console_ctrl_handler() {
+    use std::sync::Once;
+
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        // SAFETY: `console_ctrl_handler` is a valid process-lifetime console
+        // control handler.
+        let installed = unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(
+                Some(console_ctrl_handler),
+                1,
+            )
+        };
+        if installed == 0 {
+            tracing::warn!("safe mode: console control handler not installed");
+        }
+    });
+}
+
+/// Clears the crash marker when the console window is closed or the session
+/// ends. The title has no quit option in its menus: people exit by closing the
+/// game's window or the console that started it. Closing the game window runs
+/// the title's orderly shutdown (`lifecycle::end`), whose hooks clear the
+/// marker. Closing the console sends `CTRL_CLOSE_EVENT` (or logoff/shutdown
+/// events): Windows ends the process without the orderly shutdown, so the
+/// marker would survive and the next launch would start Safe Mode windowed.
+/// Clear it here first, then run the orderly-shutdown hooks best-effort (they
+/// are idempotent, so a window close racing this thread runs them once), then
+/// return FALSE so Windows' default handling still ends the process. The
+/// pipeline cache is not saved from here: the box may be closing for good,
+/// and a window-close path through `lifecycle::end` writes it already — two
+/// writers on the same cache files would be worse than a stale cache. The
+/// handler must not panic across the FFI boundary or take locks that could
+/// deadlock: it reads the marker path from a static and removes it without
+/// tracing.
+#[cfg(windows)]
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
+    if console_event_marker_action(ctrl_type) {
+        if let Some(path) = CONSOLE_MARKER_PATH.get() {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::panic::catch_unwind(larp_hle::modules::lifecycle::run_orderly_shutdown_hooks);
+        // A panicking hook must not leave the marker behind.
+        if let Some(path) = CONSOLE_MARKER_PATH.get() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    0 // FALSE: let the default handler terminate the process.
 }
 
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
@@ -767,6 +851,23 @@ mod tests {
             !relaunched.take_previous(),
             "a normal close does not ask for Safe Mode"
         );
+    }
+
+    #[test]
+    fn console_events_that_end_the_console_clear_the_marker() {
+        for event in [
+            CTRL_C_EVENT,
+            CTRL_BREAK_EVENT,
+            CTRL_CLOSE_EVENT,
+            CTRL_LOGOFF_EVENT,
+            CTRL_SHUTDOWN_EVENT,
+        ] {
+            assert!(console_event_marker_action(event), "event {event}");
+        }
+        assert!(!console_event_marker_action(3), "unknown event 3");
+        for event in [4, 7, u32::MAX] {
+            assert!(!console_event_marker_action(event), "event {event}");
+        }
     }
 
     #[test]
