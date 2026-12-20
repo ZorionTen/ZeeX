@@ -204,6 +204,7 @@ See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to j
 - **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** — original `larp` base preserved untouched on the [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch.
 - **VIctory** by Marvisak and contributors (`GPL-3.0-or-later`); the upstream repository currently answers with a DMCA takedown notice (HTTP 451).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera, and Z-ROX controller hold.
+- **VODKA** ([`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) / `vodka-rdna`, `GPL-3.0-or-later`) and its contributors (VGLALALA, Arkenoz, hodenbaer, LeagueRaINi) — the DXIL optimizer passes in `larp-shader` (`emit/bitcode/opt.rs`, `opt/amd_branches.rs`, `opt/guarded.rs`, `emit/by_hash/profiles.rs`), with the guarded-work pass adapted from @frizzynero's Whiskey (`v0.1.1`) and AMD fast-math defaults following VGLALALA's `vodka-rdna`.
 - **XCL** by ivall and contributors (`GPL-2.0-only`) as behavioral reference; the upstream repository currently answers with a DMCA takedown notice (HTTP 451).
 
 ### Community Contributors & Maintainers

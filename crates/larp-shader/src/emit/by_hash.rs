@@ -189,6 +189,223 @@ pub(super) fn current_hash() -> u64 {
     HASH.get()
 }
 
+/// Optimization profile selected for a single program by hash (`PROFILES` or
+/// `LARP_SHADER_PROFILES`), trading cross-block CSE, hoisting, and
+/// rematerialization against Wave32 register pressure and occupancy.
+/// Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) enum OptProfile {
+    /// Default pressure-aware heuristic (`Balanced` / `WideLoads` / `Standard`).
+    #[default]
+    Auto,
+    /// Pure baseline: full cross-block CSE, `DOM_LOADS`, descriptor hoisting, LICM.
+    Standard,
+    /// Pressure-aware relief: local handles/host-table/fixed/const-int,
+    /// no `DOM_LOADS`, no heap-handle hoisting, capped header LICM & loop handles.
+    Balanced,
+    /// Full pressure relief: all CSE block-local, no `DOM_LOADS`,
+    /// no `place_descriptors`, no heap-handle hoisting, no LICM.
+    Aggressive,
+    /// Baseline minus `place_descriptors`, `hoist_heap_handles`, and cross-block
+    /// `FIXED`/`DOM_LOADS`; keeps full cross-block pure `REUSE` and LICM.
+    NoFixed,
+    /// Baseline minus `place_descriptors`, `hoist_heap_handles`, and LICM;
+    /// keeps full cross-block pure `REUSE` and `FIXED`/`DOM_LOADS`.
+    NoHoist,
+    /// Baseline + Phase 1 cross-block sinking + Phase 2 selective rematerialization.
+    RematOnly,
+    /// `Balanced` + Phase 1 cross-block sinking + Phase 2 selective rematerialization.
+    BalancedRemat,
+    /// `Balanced` + Phase 1 + Phase 2 + Phase 3 intra-block sinking.
+    BalancedSinkRemat,
+    /// `Aggressive` + Phase 1 cross-block sinking + Phase 2 selective rematerialization.
+    AggressiveRemat,
+    /// `Aggressive` + Phase 1 + Phase 2 + Phase 3 intra-block sinking.
+    AggressiveSinkRemat,
+    /// `NoHoist` + Phase 1 cross-block sinking + Phase 2 selective rematerialization.
+    NoHoistRemat,
+    /// `NoFixed` + Phase 1 cross-block sinking + Phase 2 selective rematerialization.
+    NoFixedRemat,
+    /// `Standard` + aggressive shifted & reassociated 128-bit `Load4` raw-buffer vectorization.
+    WideLoads,
+    /// `Balanced` + `wide_shifted_loads`.
+    BalancedWide,
+    /// `BalancedRemat` + `wide_shifted_loads`.
+    BalancedRematWide,
+    /// `BalancedSinkRemat` + `wide_shifted_loads`.
+    BalancedSinkRematWide,
+    /// `NoHoist` + `wide_shifted_loads`.
+    NoHoistWide,
+    /// `AggressiveSinkRemat` + `wide_shifted_loads`.
+    AggressiveSinkRematWide,
+    /// `Standard` CSE/LICM/dom_loads, but `place_descriptors` hoists only loop descriptors.
+    LoopOnlyDesc,
+    /// `LoopOnlyDesc` + `wide_shifted_loads`.
+    LoopOnlyDescWide,
+}
+
+impl OptProfile {
+    fn tag(self) -> u64 {
+        match self {
+            Self::Auto => 0,
+            Self::Standard => 1,
+            Self::Balanced => 2,
+            Self::Aggressive => 3,
+            Self::NoFixed => 4,
+            Self::NoHoist => 5,
+            Self::RematOnly => 6,
+            Self::BalancedRemat => 7,
+            Self::BalancedSinkRemat => 8,
+            Self::AggressiveRemat => 9,
+            Self::AggressiveSinkRemat => 10,
+            Self::NoHoistRemat => 11,
+            Self::NoFixedRemat => 12,
+            Self::WideLoads => 13,
+            Self::BalancedWide => 14,
+            Self::BalancedRematWide => 15,
+            Self::BalancedSinkRematWide => 16,
+            Self::NoHoistWide => 17,
+            Self::AggressiveSinkRematWide => 18,
+            Self::LoopOnlyDesc => 19,
+            Self::LoopOnlyDescWide => 20,
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(Self::Auto),
+            "standard" | "std" | "baseline" => Some(Self::Standard),
+            "balanced" | "bal" | "exp9b" => Some(Self::Balanced),
+            "aggressive" | "agg" | "exp9" => Some(Self::Aggressive),
+            "nofixed" | "no_fixed" => Some(Self::NoFixed),
+            "nohoist" | "no_hoist" => Some(Self::NoHoist),
+            "rematonly" | "remat_only" | "remat" => Some(Self::RematOnly),
+            "balancedremat" | "balanced_remat" | "balremat" => Some(Self::BalancedRemat),
+            "balancedsinkremat" | "balanced_sink_remat" | "balsink" | "exp10" => {
+                Some(Self::BalancedSinkRemat)
+            }
+            "aggressiveremat" | "aggressive_remat" | "aggremat" => Some(Self::AggressiveRemat),
+            "aggressivesinkremat" | "aggressive_sink_remat" | "aggsink" => {
+                Some(Self::AggressiveSinkRemat)
+            }
+            "nohoistremat" | "nohoist_remat" | "no_hoist_remat" => Some(Self::NoHoistRemat),
+            "nofixedremat" | "nofixed_remat" | "no_fixed_remat" => Some(Self::NoFixedRemat),
+            "wideloads" | "wide_loads" | "load4" => Some(Self::WideLoads),
+            "balancedwide" | "balanced_wide" => Some(Self::BalancedWide),
+            "balancedrematwide" | "balanced_remat_wide" => Some(Self::BalancedRematWide),
+            "balancedsinkrematwide" | "balanced_sink_remat_wide" => {
+                Some(Self::BalancedSinkRematWide)
+            }
+            "nohoistwide" | "no_hoist_wide" => Some(Self::NoHoistWide),
+            "aggressivesinkrematwide" | "aggressive_sink_remat_wide" => {
+                Some(Self::AggressiveSinkRematWide)
+            }
+            "looponlydesc" | "loop_only_desc" => Some(Self::LoopOnlyDesc),
+            "looponlydescwide" | "loop_only_desc_wide" => Some(Self::LoopOnlyDescWide),
+            _ => None,
+        }
+    }
+}
+
+const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
+
+struct EnvProfiles {
+    file_digest: Option<[u8; 32]>,
+    map: std::collections::HashMap<u64, OptProfile>,
+    wildcard: Option<OptProfile>,
+}
+
+fn parse_profile_spec(spec: &str) -> EnvProfiles {
+    let mut map = std::collections::HashMap::new();
+    let mut wildcard = None;
+    for raw_line in spec.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        for token in line.split([',', ';']) {
+            let token = token.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let Some((lhs, rhs)) = token.split_once('=') else {
+                continue;
+            };
+            let Some(prof) = OptProfile::parse(rhs) else {
+                continue;
+            };
+            let key = lhs.trim();
+            if key == "*" {
+                wildcard = Some(prof);
+            } else {
+                let hex = key
+                    .strip_prefix("0x")
+                    .or_else(|| key.strip_prefix("0X"))
+                    .unwrap_or(key);
+                if let Ok(h) = u64::from_str_radix(hex, 16) {
+                    map.insert(h, prof);
+                }
+            }
+        }
+    }
+    EnvProfiles { map, wildcard, file_digest: None }
+}
+
+fn env_profiles() -> &'static EnvProfiles {
+    static ENV: std::sync::OnceLock<EnvProfiles> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        let Some(val) = std::env::var("LARP_SHADER_PROFILES").ok() else {
+            return EnvProfiles {
+                file_digest: None,
+                map: std::collections::HashMap::new(),
+                wildcard: None,
+            };
+        };
+        let trimmed = val.trim();
+        let Some(path) = trimmed.strip_prefix('@') else {
+            return parse_profile_spec(trimmed);
+        };
+        // Hash the very same read used to select the rules, including failure.
+        let read = std::fs::read_to_string(path);
+        let mut hash = blake3::Hasher::new();
+        hash.update(&[u8::from(read.is_ok())]);
+        let text = read.unwrap_or_default();
+        hash.update(text.as_bytes());
+        let mut profiles = parse_profile_spec(&text);
+        profiles.file_digest = Some(*hash.finalize().as_bytes());
+        profiles
+    })
+}
+
+#[allow(dead_code)]
+pub(super) fn profile_file_digest() -> Option<[u8; 32]> {
+    env_profiles().file_digest
+}
+
+/// The resolved optimization profile for program hash `h`.
+/// Returns `OptProfile::Auto` for `h == 0` (synthetic modules outside `enter_hash`).
+pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
+    if h == 0 {
+        return OptProfile::Auto;
+    }
+    let env = env_profiles();
+    if let Some(&prof) = env.map.get(&h) {
+        return prof;
+    }
+    if let Some(prof) = env.wildcard {
+        return prof;
+    }
+    PROFILES
+        .iter()
+        .find(|e| e.0 == h)
+        .map_or(OptProfile::Auto, |e| e.1)
+}
+
+/// The resolved optimization profile of the program currently being emitted on this thread.
+pub(crate) fn current_opt_profile() -> OptProfile {
+    opt_profile_of(current_hash())
+}
+
 /// What is done differently for a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rule {
@@ -788,6 +1005,14 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
     let has_site = super::sites::feed(h, f);
     if has_site {
         log(7);
+        any = true;
+    }
+    // (tag 18) per-shader optimization profile (`PROFILES` / `LARP_SHADER_PROFILES`)
+    let prof = opt_profile_of(h);
+    if prof != OptProfile::Auto {
+        f.u64(18);
+        log(18);
+        f.u64(prof.tag());
         any = true;
     }
     (any, has_site)
@@ -1424,6 +1649,7 @@ mod tests {
             .chain(EXCHANGED_ADDS.iter().copied())
             .chain(ROUNDED_POINT_SAMPLES.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
+            .chain(PROFILES.iter().map(|e| e.0))
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
             .chain(super::super::sites::table_hashes())
             .collect();
@@ -1446,6 +1672,7 @@ mod tests {
                     && lowering_of(h1) == lowering_of(h2)
                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
                     && stripped_gone_of(h1) == stripped_gone_of(h2)
+                    && opt_profile_of(h1) == opt_profile_of(h2)
                     && site_digest(h1) == site_digest(h2);
                 assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
             }

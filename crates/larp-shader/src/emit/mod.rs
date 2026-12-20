@@ -147,8 +147,8 @@ use larp_core::wine::on_wine;
 pub use sampler::StaticSampler;
 pub use lower::{
     bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits,
-    host_nvidia, host_uses_wave32, ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave,
-    set_host_nvidia, set_ps_keep_waterfall_default,
+    host_is_amd, host_max_wave, host_nvidia, host_uses_wave32, ps_keep_waterfall_enabled,
+    set_host_amd, set_host_max_wave, set_host_nvidia, set_ps_keep_waterfall_default,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -262,13 +262,62 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| v.to_str().is_none_or(|s| s.trim() != "0"))
 }
 
-/// The clean-up passes that run over a translated program before it is
-/// written (`bitcode::opt`): a set of that module's pass bits. Every pass
-/// is exact, so the switch is for telling a translator fault from a
-/// clean-up fault, and for measuring what the clean-up is worth.
+/// First shader register (`t<PROMOTED_SRV_BASE>` in `ROOT_CBV_SPACE`) reserved
+/// for a fork's promoted root SRVs; this tree's root indices stay below it.
+pub(crate) const PROMOTED_SRV_BASE: u8 = 128;
+
+/// Use the host's float multiply for the legacy multiply family.
+pub(crate) const FAST_MUL_LEGACY: u32 = 256;
+
+/// Enable LLVM/DXIL fast-math flags (`fast`) on f32 arithmetic and lower
+/// f32 max/min, med3, fract, f32-to-f16, and mad/mac to direct hardware
+/// DXIL intrinsics instead of multi-instruction NaN/signed-zero/software
+/// emulations.
+pub(crate) const FAST_FP: u32 = 512;
+
+/// In a program with a float class check, keep the exact legacy multiply
+/// only where a class check, an ordered or unordered compare, or a strict
+/// output can read the product (its backward cone), and take the host
+/// multiply elsewhere as programs without a check do.
+pub(crate) const CLASS_CONE_MUL: u32 = 16384;
+
+static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// VGLALALA, vodka-rdna #76. Keep v0.7.0's default pass mask on the
+// reported RX 9070 and 9060 families. Don't infer it for unknown PCI IDs.
+fn rx_9000_device(vendor: u32, device: u32) -> bool {
+    vendor == 0x1002 && matches!(device, 0x7550 | 0x7590)
+}
+
+/// Record the selected adapter before preparation or gameplay creates a cache key.
+pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
+    let selected = rx_9000_device(vendor, device);
+    RX_9000.store(selected, std::sync::atomic::Ordering::Relaxed);
+    selected
+}
+
+pub fn host_rx_9000() -> bool {
+    RX_9000.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`shader_opt`] as a test needs it, without
+    /// touching the process-wide parsed options or the environment.
+    static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_shader_opt(mask: Option<u32>) -> Option<u32> {
+    TEST_SHADER_OPT.replace(mask)
+}
+
+/// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
-/// - unset: the established passes (`127`); handle hoisting is opt-in.
-/// - `0`: none (the module as the lowering made it).
+/// - unset: `DEAD | FOLD` (dead code, constants and identities, core
+///   clean-up). The other passes stay opt-in until each is clean and
+///   measured on screen. `LARP_AMD_FAST_FP=1` opts the full set in on AMD.
+/// - `0`: disable all optional passes.
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
 ///   says about its condition, 16 one read for one place within a block,
@@ -276,21 +325,81 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
-///   128 a heap handle of a uniform index, and what its index is made
-///   from, made once in a block above the loops and branches that use it
-///   (opt-in; `255` enables it with every established pass).
-///   256 loop-invariant instructions computed once, before their loop
-///   (opt-in; default `127` keeps it off, `383` enables it with the
-///   established passes).
-///   512 backward guarded-demand simplification (opt-in; default `127`
-///   keeps it off, `639` enables it with the established passes, `1023`
-///   enables all passes).
+///   128 unsigned address bounds and integer cast chains.
+///   256 host float multiplication for legacy instructions, including its
+///   usual signed-zero and NaN/Inf behavior.
+///   512 fast-math flags on f32 binary ops (`fast`), hardware `legacyF32ToF16`,
+///   direct `FMax`/`FMin`/`Frac`/`FMad`/`Saturate`, and f32 algebraic folding.
+///   1024 native float classification and folds for lane counts, uniform
+///   broadcasts, quad differences, float joins, and (with 512) f16 round trips.
+///   2048 eliminate per-lane register selects where all uses share a guard,
+///   and reuse dominating values exposed by late rewrites.
+///   4096 coalescing contiguous raw SRV loads (`WIDE`) and Wave32 cooperative
+///   interval scan loop rewriting.
+///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
-    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    #[cfg(test)]
+    if let Some(mask) = TEST_SHADER_OPT.get() {
+        return mask;
+    }
+    // A tool may ask before a device is selected. Cache the parsed options,
+    // then choose the effective mask for both translation and the cache key.
+    static PASSES: std::sync::OnceLock<ShaderPasses> = std::sync::OnceLock::new();
+    let passes = PASSES.get_or_init(|| {
+        let mask = std::env::var("LARP_SHADER_OPT").ok();
+        let fast = std::env::var("LARP_AMD_FAST_FP").ok();
+        ShaderPasses::new(mask.as_deref(), fast.as_deref())
+    });
+    if !host_is_amd() {
+        passes.other
+    } else if RX_9000.load(std::sync::atomic::Ordering::Relaxed) {
+        passes.rx_9000
+    } else {
+        passes.radeon
+    }
+}
+
+struct ShaderPasses {
+    other: u32,
+    radeon: u32,
+    rx_9000: u32,
+}
+
+impl ShaderPasses {
+    fn new(mask: Option<&str>, fast: Option<&str>) -> Self {
+        let other = shader_passes(mask, fast, false);
+        let radeon = shader_passes(mask, fast, true);
+        // Both masks already honor an explicit LARP_SHADER_OPT. Only a
+        // recognized AMD override should replace the family default.
+        let rx_9000 = if lighting_override(fast).is_some() { radeon } else { other };
+        Self { other, radeon, rx_9000 }
+    }
+}
+
+fn lighting_override(value: Option<&str>) -> Option<bool> {
+    match value?.trim() {
+        s if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") => Some(true),
+        s if s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    }
+}
+
+/// Adapted from VGLALALA/vodka-rdna 91aa79c. Fast math can spread NaN/Inf
+/// through indirect lighting on Radeon. A valid explicit mask still wins.
+fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 {
+    // The optimizer's exact passes only by default. VODKA's fast-math,
+    // legacy-multiply and class-cone bits are opt-in, not default, until
+    // they have been checked against this fork's lowering on screen.
+    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
+    let default = if amd && lighting_override(amd_fast) == Some(true) {
+        all
+    } else {
+        bitcode::opt::DEFAULT
+    };
+    parse_shader_mask(value).map_or(default, |n| n & all)
 }
 
 /// Whether mesh primitive exports strip edge flags from their vertex indices.
@@ -352,21 +461,25 @@ fn parse_shader_number(value: Option<&str>) -> Option<u128> {
 /// `docs/environment-variables.md` -- instead of falling back to the
 /// established passes, at any width (a past-`u128::MAX` value truncates
 /// the same way, rather than saturating to all-ones).
-fn parse_shader_opt(value: Option<&str>) -> u32 {
-    let Some((digits, radix)) = shader_number_digits(value) else {
-        return bitcode::opt::DEFAULT;
-    };
+fn parse_shader_mask(value: Option<&str>) -> Option<u32> {
+    let (digits, radix) = shader_number_digits(value)?;
     if digits.is_empty() {
-        return bitcode::opt::DEFAULT;
+        return None;
     }
     let mut low: u32 = 0;
     for c in digits.chars() {
-        let Some(d) = c.to_digit(radix) else {
-            return bitcode::opt::DEFAULT;
-        };
+        let d = c.to_digit(radix)?;
         low = low.wrapping_mul(radix).wrapping_add(d);
     }
-    low & bitcode::opt::ALL
+    Some(low)
+}
+
+#[cfg(test)]
+fn parse_shader_opt(value: Option<&str>) -> u32 {
+    match parse_shader_mask(value) {
+        Some(low) => low & bitcode::opt::ALL,
+        None => bitcode::opt::DEFAULT,
+    }
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -382,8 +495,26 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
 
 #[cfg(test)]
 mod shader_env_tests {
-    use super::bitcode::opt::{ALL, DEFAULT};
-    use super::{DEFAULT_LOOP_LIMIT, parse_loop_limit, parse_shader_opt};
+    use super::bitcode::opt::{ALL, DEAD, DEFAULT, FOLD};
+    use super::{DEFAULT_LOOP_LIMIT, FAST_FP, FAST_MUL_LEGACY, parse_loop_limit, parse_shader_opt, shader_passes};
+
+    #[test]
+    fn default_shader_opt_is_the_clean_core() {
+        for mask in [DEFAULT, parse_shader_opt(None), shader_passes(None, None, false), shader_passes(None, None, true)] {
+            assert_eq!(mask, DEAD | FOLD, "default mask {mask:#x}");
+        }
+        for mask in [shader_passes(None, None, false), shader_passes(None, None, true)] {
+            assert_eq!(mask & FAST_FP, 0);
+            assert_eq!(mask & FAST_MUL_LEGACY, 0);
+        }
+        assert_eq!(
+            shader_passes(None, Some("1"), true) & (FAST_FP | FAST_MUL_LEGACY),
+            FAST_FP | FAST_MUL_LEGACY
+        );
+        assert_eq!(shader_passes(Some("0"), Some("1"), true), 0);
+        assert_eq!(shader_passes(Some("0x200"), Some("0"), true), FAST_FP);
+        assert_eq!(shader_passes(Some("0x100"), None, false), FAST_MUL_LEGACY);
+    }
 
     #[test]
     fn shader_opt_accepts_uppercase_hex_and_a_leading_plus() {

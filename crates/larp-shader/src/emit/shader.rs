@@ -399,6 +399,9 @@ impl Shader {
 
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
+        if pixel {
+            m.set_pixel_stage();
+        }
         let void = m.void();
         let i1 = m.int(1);
         let i8 = m.int(8);
@@ -927,9 +930,31 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
+        let fast_fp = super::shader_opt() & super::FAST_FP != 0;
+        self.m.set_fast_fp(fast_fp);
+        let strict_outputs: Vec<u32> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, el)| matches!(el.kind, 3 | 4 | 5 | 17 | 18 | 19))
+            .map(|(id, _)| id as u32)
+            .collect();
+        self.m.set_strict_outputs(strict_outputs);
+        self.m.set_allow_fmad_contract(fast_fp);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            // Only under the opt-in `GUARDS` bit; `guard_material_work`
+            // checks its own lighting/wave-skip switches (`LARP_LIGHTING_GATES`,
+            // `LARP_WAVE_FAST_SKIP`, `LARP_LOOP_LIGHTING_GATES`,
+            // `LARP_PIXEL_WAVE_SKIP`).
+            if (self.threads.is_some() || self.pixel)
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+                && passes & super::bitcode::opt::GUARDS != 0
+            {
+                self.m.guard_material_work();
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
@@ -942,6 +967,9 @@ impl Shader {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
             }
         }
         #[cfg(test)]

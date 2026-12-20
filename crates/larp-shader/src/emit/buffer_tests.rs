@@ -1355,16 +1355,22 @@ pub(super) mod gpu {
     mod host_float_tests {
         use super::*;
 
-        struct ResetFloatBits(Option<u32>);
+        struct ResetFloatBits(Option<u32>, Option<u32>);
         impl Drop for ResetFloatBits {
             fn drop(&mut self) {
                 crate::emit::lower::set_test_host_float_bits(self.0);
+                crate::emit::set_test_shader_opt(self.1);
             }
         }
 
         pub(super) fn with_float_bits<R>(bits: u32, f: impl FnOnce() -> R) -> R {
             let prev = crate::emit::lower::set_test_host_float_bits(Some(bits));
-            let _guard = ResetFloatBits(prev);
+            // These tests check the lower's host-float forms bit for bit; keep
+            // the optimizer's exact module passes on but its fast-math option
+            // bits (FAST_FP / FAST_MUL_LEGACY) off, as they were before their
+            // default mask included them.
+            let prev_opt = crate::emit::set_test_shader_opt(Some(crate::emit::bitcode::opt::ALL));
+            let _guard = ResetFloatBits(prev, prev_opt);
             f()
         }
 
@@ -2257,7 +2263,6 @@ pub(super) mod gpu {
             0,
             (|_| {}, |_| {}),
         );
-        lower::TEST_HOST_WAVE32.set(was);
         let native = cs_native(&body, false, test_cs_io(threads), true, None, 0);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let (paired, wave) = super::super::lane_pairs(
@@ -2267,6 +2272,7 @@ pub(super) mod gpu {
             &p,
         )
         .expect("lane pairs");
+        lower::TEST_HOST_WAVE32.set(was);
         assert!(kept);
         assert_eq!(wave, Some(32));
         assert_eq!(emitted.dxil, paired.dxil);
@@ -2417,7 +2423,6 @@ pub(super) mod gpu {
             0,
             (|_| {}, |_| {}),
         );
-        lower::TEST_HOST_WAVE32.set(was);
         let native = cs_native(&body, false, test_cs_io(threads), true, None, 0);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let (paired, wave) = super::super::lane_pairs(
@@ -2427,6 +2432,7 @@ pub(super) mod gpu {
             &p,
         )
         .expect("lane pairs");
+        lower::TEST_HOST_WAVE32.set(was);
         assert_eq!(wave, Some(32));
         assert_eq!(emitted.dxil, paired.dxil);
     }
