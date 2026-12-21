@@ -164,6 +164,15 @@ clean; dirty rows were killed immediately and rolled back.
   and `cargo test -p larp-shader` passes. All other passes (and the fast
   bits) stay opt-in through `LARP_SHADER_OPT`; `LARP_AMD_FAST_FP=1`
   still opts the full AMD set in.
+- **2026-12-21 night — exterior/boat regression under mask 3:** the default
+  `DEAD | FOLD` test build (`2026.12.21.03`) still ghosted on exterior
+  water/boat views even though the fixed room harness view was clean. The
+  remaining FOLD defect is open; the visual gate must include an exterior/boat
+  view, not only the interior room. The proven 2026.12.14.01 engine is restored
+  as `zx\ZX.exe`; `zx\ZX.exe.bak` keeps the 2026.12.21.03 optimizer test build.
+  Dec 19–21 pipeline blobs were pruned from D:, so any fresh optimizer-mask run
+  is cold-compile heavy; do not deploy a new default until the pipeline cache is
+  warmed and exterior/boat views are pixel-checked.
 - **Next:** isolate which REUSE×FOLD path or DEAD-gated REUSE extra
   breaks the room, fix it so the full module set can return to the
   default, and then run the two-lap measurement against the 45.8 ms
