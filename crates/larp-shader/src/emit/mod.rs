@@ -147,8 +147,9 @@ use larp_core::wine::on_wine;
 pub use sampler::StaticSampler;
 pub use lower::{
     bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits,
-    host_is_amd, host_max_wave, host_nvidia, host_uses_wave32, ps_keep_waterfall_enabled,
-    set_host_amd, set_host_max_wave, set_host_nvidia, set_ps_keep_waterfall_default,
+    host_is_amd, host_is_rdna2, host_max_wave, host_nvidia, host_uses_wave32,
+    ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave, set_host_nvidia,
+    set_host_rdna2, set_ps_keep_waterfall_default,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -300,6 +301,15 @@ pub fn host_rx_9000() -> bool {
     RX_9000.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 2 card (RX 6000,
+/// discrete), by the ranges Linux's `amdgpu` lists for its chips: Navi 21 (`0x73A0`-`0x73BF`),
+/// Navi 22 (`0x73C0`-`0x73DF`), Navi 23 (`0x73E0`-`0x73FF`) and Navi 24 (`0x7420`-`0x743F`).
+/// The RX 7600M XT (`0x73F0`, Navi 33) is an RDNA 3 exception inside the Navi 23 range.
+/// The RDNA 2 graphics of APUs (Van Gogh, Rembrandt, Raphael, Mendocino) are not counted.
+pub fn rdna2_device(device: u32) -> bool {
+    device != 0x73F0 && matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: [`shader_opt`] as a test needs it, without
@@ -314,9 +324,9 @@ pub(crate) fn set_test_shader_opt(mask: Option<u32>) -> Option<u32> {
 
 /// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
-/// - unset: `DEAD | FOLD` (dead code, constants and identities, core
-///   clean-up). The other passes stay opt-in until each is clean and
-///   measured on screen. `LARP_AMD_FAST_FP=1` opts the full set in on AMD.
+/// - unset: every pass except fast floating-point math on AMD devices
+///   outside the RX 9000 allowlist. `LARP_AMD_FAST_FP=0/1` overrides both
+///   fast passes on AMD.
 /// - `0`: disable all optional passes.
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -390,14 +400,11 @@ fn lighting_override(value: Option<&str>) -> Option<bool> {
 /// Adapted from VGLALALA/vodka-rdna 91aa79c. Fast math can spread NaN/Inf
 /// through indirect lighting on Radeon. A valid explicit mask still wins.
 fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 {
-    // The optimizer's exact passes only by default. VODKA's fast-math,
-    // legacy-multiply and class-cone bits are opt-in, not default, until
-    // they have been checked against this fork's lowering on screen.
     let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
-    let default = if amd && lighting_override(amd_fast) == Some(true) {
-        all
+    let default = if amd && lighting_override(amd_fast) != Some(true) {
+        all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL)
     } else {
-        bitcode::opt::DEFAULT
+        all
     };
     parse_shader_mask(value).map_or(default, |n| n & all)
 }
@@ -454,12 +461,12 @@ fn parse_shader_number(value: Option<&str>) -> Option<u128> {
     Some(acc)
 }
 
-/// `LARP_SHADER_OPT`'s value; the established passes when it is unset or
+/// `LARP_SHADER_OPT`'s value; the default passes when it is unset or
 /// unreadable. Handle hoisting remains opt-in pending isolated runtime A/B.
 /// The bitmask is folded in `u32` (wrapping), so a bitmask past `u32::MAX`
 /// keeps its low pass bits -- the documented contract in
 /// `docs/environment-variables.md` -- instead of falling back to the
-/// established passes, at any width (a past-`u128::MAX` value truncates
+/// default passes, at any width (a past-`u128::MAX` value truncates
 /// the same way, rather than saturating to all-ones).
 fn parse_shader_mask(value: Option<&str>) -> Option<u32> {
     let (digits, radix) = shader_number_digits(value)?;
@@ -476,8 +483,9 @@ fn parse_shader_mask(value: Option<&str>) -> Option<u32> {
 
 #[cfg(test)]
 fn parse_shader_opt(value: Option<&str>) -> u32 {
+    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
     match parse_shader_mask(value) {
-        Some(low) => low & bitcode::opt::ALL,
+        Some(low) => low & all,
         None => bitcode::opt::DEFAULT,
     }
 }
@@ -495,25 +503,52 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
 
 #[cfg(test)]
 mod shader_env_tests {
-    use super::bitcode::opt::{ALL, DEAD, DEFAULT, FOLD};
-    use super::{DEFAULT_LOOP_LIMIT, FAST_FP, FAST_MUL_LEGACY, parse_loop_limit, parse_shader_opt, shader_passes};
+    use super::bitcode::opt::{ALL, DEFAULT};
+    use super::{
+        CLASS_CONE_MUL, DEFAULT_LOOP_LIMIT, FAST_FP, FAST_MUL_LEGACY, parse_loop_limit,
+        parse_shader_opt, shader_passes,
+    };
 
     #[test]
-    fn default_shader_opt_is_the_clean_core() {
-        for mask in [DEFAULT, parse_shader_opt(None), shader_passes(None, None, false), shader_passes(None, None, true)] {
-            assert_eq!(mask, DEAD | FOLD, "default mask {mask:#x}");
+    fn default_shader_opt_matches_vodka_defaults() {
+        let all = ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
+        let strict = ALL;
+        assert_eq!(DEFAULT, all);
+        assert_eq!(parse_shader_opt(None), DEFAULT);
+        assert_eq!(shader_passes(None, None, false), all);
+        assert_eq!(shader_passes(None, None, true), strict);
+        let defaults = super::ShaderPasses::new(None, None);
+        assert_eq!((defaults.other, defaults.radeon, defaults.rx_9000), (all, strict, all));
+        for fast in [None, Some("0"), Some(" OFF "), Some("false"), Some("typo")] {
+            assert_eq!(shader_passes(None, fast, true), strict);
         }
-        for mask in [shader_passes(None, None, false), shader_passes(None, None, true)] {
-            assert_eq!(mask & FAST_FP, 0);
-            assert_eq!(mask & FAST_MUL_LEGACY, 0);
+        for fast in ["1", " on ", "TRUE"] {
+            assert_eq!(shader_passes(None, Some(fast), true), all);
         }
-        assert_eq!(
-            shader_passes(None, Some("1"), true) & (FAST_FP | FAST_MUL_LEGACY),
-            FAST_FP | FAST_MUL_LEGACY
-        );
+        assert_eq!(shader_passes(None, Some("1"), true) & (FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL), FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL);
         assert_eq!(shader_passes(Some("0"), Some("1"), true), 0);
+        assert_eq!(shader_passes(Some("3"), None, false), 3);
+        assert_eq!(shader_passes(Some("3"), None, true), 3);
         assert_eq!(shader_passes(Some("0x200"), Some("0"), true), FAST_FP);
         assert_eq!(shader_passes(Some("0x100"), None, false), FAST_MUL_LEGACY);
+        assert_eq!(shader_passes(Some("0x4000"), None, true), CLASS_CONE_MUL);
+        assert_eq!(shader_passes(Some("junk"), None, false), all);
+        assert_eq!(shader_passes(Some("junk"), None, true), strict);
+    }
+
+    #[test]
+    fn fast_hooks_default_on_and_can_be_disabled() {
+        for (bit, name) in [
+            (FAST_MUL_LEGACY, "FAST_MUL_LEGACY"),
+            (FAST_FP, "FAST_FP"),
+            (CLASS_CONE_MUL, "CLASS_CONE_MUL"),
+        ] {
+            assert_ne!(DEFAULT & bit, 0, "{name}");
+            assert_ne!(shader_passes(None, None, false) & bit, 0, "{name}");
+            assert_eq!(shader_passes(None, None, true) & bit, 0, "{name}");
+            assert_ne!(shader_passes(Some("invalid"), None, false) & bit, 0, "{name}");
+            assert_eq!(shader_passes(Some("0"), None, false) & bit, 0, "{name}");
+        }
     }
 
     #[test]
@@ -531,7 +566,7 @@ mod shader_env_tests {
         assert_eq!(parse_shader_opt(Some("4294967296")), 0);
         assert_eq!(parse_shader_opt(Some("4294967312")), 16);
         assert_eq!(parse_shader_opt(Some("0x100000010")), 16);
-        assert_eq!(parse_shader_opt(Some("4294967295")), ALL);
+        assert_eq!(parse_shader_opt(Some("4294967295")), DEFAULT);
         assert_eq!(parse_shader_opt(None), DEFAULT);
         assert_eq!(parse_shader_opt(Some("junk")), DEFAULT);
         // Past `u128::MAX` (`2^128`): the low 32 bits are still the low
@@ -764,16 +799,27 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     s.inputs = vec![position];
     let b = s.entry;
     let h = s.user_data_handle();
-    s.user_data = 1;
+    // The row plus the host's zero, as `lower::Lower::user_at` does (`USER_ZERO`).
+    let zeroed = lower::user_zero_wanted(HwStage::Ps);
+    s.user_data = 1 + u32::from(zeroed);
     let row = s.m.i32(0);
-    let r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    let mut r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    if zeroed {
+        let zero = s.m.extract(b, r, 1);
+        let row = s.m.bin(b, bitcode::Bin::Add, row, zero);
+        r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    }
     let mask = s.m.extract(b, r, 0);
     s.kill_by_quad_mask(b, 0, mask);
     s.m.terminate(b, bitcode::Term::Ret);
+    let mut user_data = vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }];
+    if zeroed {
+        user_data.push(UserData { index: 1, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 });
+    }
     Ok(HostShader {
         stage: HwStage::Ps,
         dxil: s.finish(),
-        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
+        user_data,
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
@@ -1022,6 +1068,32 @@ thread_local! {
     /// Why the last [`translate_built_hashed`] on this thread left its killed lanes leaving at the
     /// kill, if it did ([`live_quads_fell_back`]).
     static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
+    static PLACEMENT_SKIP: std::cell::Cell<Option<(u64, PlacementSkip)>> = const { std::cell::Cell::new(None) };
+    static PLACEMENT_AUDIT: std::cell::RefCell<Option<Vec<Result<(), String>>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacementSkip {
+    LoopLimit,
+    Pressure { before: usize, after: usize },
+}
+
+/// Check all placements retained during this offline translation, including retries.
+/// An empty list means no placement was kept. Preserve the enclosing scope on panic.
+pub fn audit_placement<R>(run: impl FnOnce() -> R) -> (R, Vec<Result<(), String>>) {
+    struct Restore(Option<Vec<Result<(), String>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PLACEMENT_AUDIT.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(PLACEMENT_AUDIT.replace(Some(Vec::new())));
+    (run(), PLACEMENT_AUDIT.take().unwrap())
+}
+
+/// Take the most recent skip for the offline translator's report.
+pub fn take_placement_skip() -> Option<(u64, PlacementSkip)> {
+    PLACEMENT_SKIP.take()
 }
 
 /// Whether the last translation on this thread fell back to killed lanes leaving at the kill,

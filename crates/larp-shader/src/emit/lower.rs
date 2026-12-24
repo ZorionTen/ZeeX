@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
-use super::bitcode::{Attr, Bin, Cast, FxHashMap, Rmw, Term, V, pred};
+use super::bitcode::{Attr, Bin, Cast, FxHashMap, Module, Rmw, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
@@ -39,9 +39,80 @@ mod dot;
 
 type Why = &'static str;
 
+fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
+    let product = m.bin(block, Bin::Mul, a, b);
+    if fast {
+        return product;
+    }
+    let zero = m.f32(0);
+    // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
+    // check only the non-constant factor when one factor is a finite non-zero normal constant;
+    // for two dynamic operands fall through to the 2-compare baseline instead of emitting
+    // FAbs + FAbs + FMin + OEQ (which bloats DXIL without helping).
+    if host_float_bits() & 2 != 0 {
+        let nonzero_normal = |x: V| m.float_k(x).is_some_and(|k| k.is_normal());
+        let asked = if nonzero_normal(a) {
+            Some(b)
+        } else if nonzero_normal(b) {
+            Some(a)
+        } else {
+            None
+        };
+        if let Some(asked) = asked {
+            let z = m.cmp(block, pred::OEQ, asked, zero);
+            return m.select(block, z, zero, product);
+        }
+    }
+    let a_zero = m.cmp(block, pred::OEQ, a, zero);
+    let b_zero = m.cmp(block, pred::OEQ, b, zero);
+    let either_zero = m.bin(block, Bin::Or, a_zero, b_zero);
+    m.select(block, either_zero, zero, product)
+}
+
+#[cfg(test)]
+#[test]
+fn host_float_bits_gating_and_legacy_mul_shortcut() {
+    assert_eq!(resolve_host_float_bits(0b111, false), 0);
+    assert_eq!(resolve_host_float_bits(0b111, true), 0b111);
+    assert_eq!(resolve_host_float_bits(0b101, true), 0b101);
+    assert_eq!(resolve_host_float_bits(0xff, true), 0b111);
+
+    let prev = set_test_host_float_bits(Some(0b010));
+    let mut m = Module::default();
+    let b = m.new_block();
+    let f32t = m.float();
+    let ptr = m.global("x", f32t, 3);
+    let dyn_x = m.load(b, ptr); // Inst(0)
+    let dyn_y = m.load(b, ptr); // Inst(1)
+    let norm = m.f32(2.0f32.to_bits());
+    let sub = m.f32(0x0000_0001);
+    // Normal constant shortcut: mul + cmp + select (3 insts -> Inst(4))
+    let r_norm = legacy_product(&mut m, b, dyn_x, norm, false);
+    // Subnormal constant falls back to 2-compare baseline (5 insts -> Inst(9))
+    let r_sub = legacy_product(&mut m, b, dyn_x, sub, false);
+    // Dynamic pair falls back to 2-compare baseline (5 insts -> Inst(14))
+    let r_dyn = legacy_product(&mut m, b, dyn_x, dyn_y, false);
+    set_test_host_float_bits(prev);
+
+    assert_eq!(r_norm, V::Inst(4));
+    assert_eq!(r_sub, V::Inst(9));
+    assert_eq!(r_dyn, V::Inst(14));
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_product_fast_path_emits_one_instruction() {
+    for (fast, result) in [(true, V::Inst(0)), (false, V::Inst(4))] {
+        let mut module = Module::default();
+        let block = module.new_block();
+        let zero = module.f32(0);
+        let infinity = module.f32(f32::INFINITY.to_bits());
+        assert_eq!(legacy_product(&mut module, block, zero, infinity, fast), result);
+    }
+}
+
 /// The ten class bits are sNaN, qNaN, -inf, -normal, -subnormal, -0,
 /// +0, +subnormal, +normal and +inf, in that order.
-#[cfg(test)]
 pub(super) fn emit_float_class(
     s: &mut Shader,
     c: usize,
@@ -115,7 +186,6 @@ pub(super) fn emit_float_class(
     s.m.cmp(c, pred::NE, bit, zero)
 }
 
-#[cfg(test)]
 fn f32_class_test(s: &mut Shader, block: usize, x: V, mask: u32) -> Option<V> {
     const SIGN: u32 = 0x8000_0000;
     const INF: u32 = 0x7f80_0000;
@@ -2023,6 +2093,8 @@ struct Lower<'a> {
     /// The tracked MODE fields on entry to each IR block and at the current instruction.
     float_modes: &'a [FloatMode],
     float_mode: FloatMode,
+    /// Whether the program has a float class check (`v_cmp_class_*`).
+    has_class_check: bool,
     ieee: &'a IeeeUses,
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
@@ -5832,6 +5904,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is AMD (as `larp-gpu`'s
 /// `Host::is_amd` decides), enabling AMD-only workarounds (such as BVH
@@ -5845,6 +5918,17 @@ pub fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Tells the translator whether the host GPU is an RX 6000 card (RDNA 2,
+/// [`super::rdna2_device`]): AMD-only forms not yet measured there are off by default then.
+pub fn set_host_rdna2(on: bool) {
+    HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_rdna2`] said the host GPU is an RDNA 2 card.
+pub fn host_is_rdna2() -> bool {
+    HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// An on-by-default switch: off for `0`, `off` or `false`.
 pub(crate) fn env_switch_on(name: &str) -> bool {
     env_switch_value(std::env::var(name).ok().as_deref())
@@ -5856,6 +5940,14 @@ pub(crate) fn env_switch_value(value: Option<&str>) -> bool {
         Some(s) => !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false")),
         None => true,
     }
+}
+
+/// `LARP_PLACE_VALUES` (default on; `0`, `off` or `false` turns it off): on a
+/// Radeon card, a compute program that repeats much of its arithmetic in
+/// sibling branches makes it once (`super::bitcode::opt::values`).
+pub(crate) fn place_values() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_PLACE_VALUES"))
 }
 
 /// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
@@ -6044,7 +6136,7 @@ pub(super) fn ps_keep_waterfall_for(default: bool, override_val: Option<&str>) -
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
 /// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
 /// GPUs read their rows as before.
-fn user_zero_wanted(stage: HwStage) -> bool {
+pub(super) fn user_zero_wanted(stage: HwStage) -> bool {
     #[cfg(test)]
     if let Some(wanted) = TEST_USER_ZERO.get() {
         return wanted;
@@ -6535,6 +6627,12 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        let has_class_check = insts().any(|i| {
+            matches!(
+                i.name(),
+                "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
+            )
+        });
         // A compute program whose threads hand each other data through memory across its group
         // barriers (writes and reads of views, `s_barrier`): mark its UAVs globally coherent.
         // The console runs a group on one CU (shared vector cache); an AMD RDNA host runs it
@@ -6976,6 +7074,7 @@ impl<'a> Lower<'a> {
             live_guards: HashMap::new(),
             float_modes: &fixed.float_modes,
             float_mode: FloatMode::INITIAL,
+            has_class_check,
             ieee,
             ray_queries: HashMap::new(),
             user_zero: None,
@@ -9061,9 +9160,24 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
+        let mut f = self.unmodified_fsrc(inst, k)?;
+        if v.abs >> k & 1 != 0 {
+            f = self.unary(6, f);
+        }
+        if v.neg >> k & 1 != 0 {
+            let z = self.s.m.f32(0x8000_0000);
+            f = self.s.m.bin(self.cur, Bin::Sub, z, f);
+        }
+        Ok(f)
+    }
+
+    fn unmodified_fsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
         let op = *v.src.get(k).ok_or("a missing operand")?;
         let selected = Self::sdwa_src(inst, k);
-        let mut f = match op {
+        Ok(match op {
             _ if selected.is_some() => {
                 let (sel, sext) = selected.expect("checked");
                 let x = self.operand(inst, &op)?;
@@ -9095,15 +9209,7 @@ impl<'a> Lower<'a> {
                 let x = self.operand(inst, &op)?;
                 self.as_float(x)
             }
-        };
-        if v.abs >> k & 1 != 0 {
-            f = self.unary(6, f);
-        }
-        if v.neg >> k & 1 != 0 {
-            let z = self.s.m.f32(0x8000_0000);
-            f = self.s.m.bin(self.cur, Bin::Sub, z, f);
-        }
-        Ok(f)
+        })
     }
 
     /// Whether [`Self::fsrc`] reads sources `j` and `k` of `inst` as one value: the
@@ -9170,6 +9276,11 @@ impl<'a> Lower<'a> {
         )
     }
 
+    #[inline]
+    fn fast_fp(&self) -> bool {
+        super::shader_opt() & super::FAST_FP != 0
+    }
+
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
@@ -9186,7 +9297,8 @@ impl<'a> Lower<'a> {
                 .float_k(x)
                 .is_some_and(|k| k.is_normal() || k.is_infinite() || k.is_nan())
         };
-        if host_float_bits() & 1 != 0
+        if self.fast_fp()
+            || host_float_bits() & 1 != 0
             || a == b
             || nonzero_const(a)
             || nonzero_const(b)
@@ -9351,6 +9463,11 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if self.fast_fp() {
+            return self
+                .s
+                .op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+        }
         if !rtz {
             // The nearest-even branches below are kept as the reference this
             // conversion-free form must match; `rne_tests` compares them.
@@ -9587,6 +9704,30 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        if self.fast_fp() {
+            let fa = self.s.m.f32_value(a).filter(|x| x.is_finite());
+            let fb = self.s.m.f32_value(b).filter(|x| x.is_finite());
+            let fc = self.s.m.f32_value(third).filter(|x| x.is_finite());
+            let clamp_pair = match (fa, fb, fc) {
+                (Some(x), Some(y), _) => Some((third, (a, x), (b, y))),
+                (Some(x), _, Some(y)) => Some((b, (a, x), (third, y))),
+                (_, Some(x), Some(y)) => Some((a, (b, x), (third, y))),
+                _ => None,
+            };
+            if let Some((x, (v0, f0), (v1, f1))) = clamp_pair {
+                let ((lo_v, lo_f), (hi_v, hi_f)) =
+                    if f0 <= f1 { ((v0, f0), (v1, f1)) } else { ((v1, f1), (v0, f0)) };
+                if lo_f == 0.0 && hi_f == 1.0 {
+                    return self.unary(7, x);
+                }
+                let t = self.binary(35, x, lo_v);
+                return self.binary(36, t, hi_v);
+            }
+            let lo = self.binary(36, a, b);
+            let hi = self.binary(35, a, b);
+            let t = self.binary(36, hi, third);
+            return self.binary(35, lo, t);
+        }
         // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
         if host_float_bits() & 4 != 0 {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
@@ -9765,9 +9906,14 @@ impl<'a> Lower<'a> {
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
-        let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
+        if self.fast_fp() {
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin(c, Bin::Mul, part, k);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
+        let zero = self.s.m.f32(0);
         let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
         let part = self.s.m.select(c, is_zero, x, part);
         let k = self.s.m.f32(TWO_PI.to_bits());
@@ -9812,7 +9958,6 @@ impl<'a> Lower<'a> {
         if is_zero(a) || is_zero(b) {
             return self.s.m.f32(0);
         }
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
         // Both provably finite and non-negative: neither can be Inf/NaN/-0.0, so
         // plain `fmul` is 100% bit-exact everywhere and unlocks hardware FFMA.
         if self.s.m.is_provably_finite_f32(a, 6)
@@ -9820,7 +9965,7 @@ impl<'a> Lower<'a> {
             && self.s.m.is_provably_nonneg_f32(a, 6)
             && self.s.m.is_provably_nonneg_f32(b, 6)
         {
-            return m;
+            return self.s.m.bin(c, Bin::Mul, a, b);
         }
         // A factor that is never zero (a normal constant, or a value proven to lie away
         // from zero, which no host's compare flushes) needs no compare: with both such,
@@ -9828,12 +9973,13 @@ impl<'a> Lower<'a> {
         let nonzero_a = self.s.m.is_provably_nonzero_finite_f32(a);
         let nonzero_b = self.s.m.is_provably_nonzero_finite_f32(b);
         if nonzero_a && nonzero_b {
-            return m;
+            return self.s.m.bin(c, Bin::Mul, a, b);
         }
+        let fast_mul = super::shader_opt() & super::FAST_MUL_LEGACY != 0;
         // NVIDIA host float fast-path (default ON on NVIDIA): with one never-zero
         // factor, only the other one's compare is left. Finite factors are not enough
         // to drop a compare: `-3 * 0` is -0 where the legacy product is +0.
-        if host_float_bits() & 2 != 0 {
+        if !fast_mul && host_float_bits() & 2 != 0 {
             let asked = if nonzero_a {
                 Some(b)
             } else if nonzero_b {
@@ -9842,16 +9988,39 @@ impl<'a> Lower<'a> {
                 None
             };
             if let Some(asked) = asked {
+                let product = self.s.m.bin(c, Bin::Mul, a, b);
                 let zero = self.s.m.f32(0);
                 let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-                return self.s.m.select(c, z, zero, m);
+                return self.s.m.select(c, z, zero, product);
             }
         }
-        let zero = self.s.m.f32(0);
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
-        self.s.m.select(c, z, zero, m)
+        let a_non_fin = self.s.m.may_be_non_finite(a, 3);
+        let b_non_fin = self.s.m.may_be_non_finite(b, 3);
+        let host = fast_mul && !a_non_fin && !b_non_fin;
+        let fast = host && !self.has_class_check;
+        if fast {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        // When exactly one factor is finite (cannot be ±Inf/NaN) and there are
+        // no float class checks, `finite * ±0.0` is already `±0.0`, so only
+        // `finite == 0.0` can collide with a non-finite partner (`0 * Inf`).
+        if fast_mul && !self.has_class_check && (a_non_fin != b_non_fin) {
+            let finite_op = if !a_non_fin { a } else { b };
+            let product = self.s.m.bin(c, Bin::Mul, a, b);
+            if self.s.m.float_k(finite_op).is_some_and(|k| k.is_finite() && k != 0.0) {
+                return product;
+            }
+            let zero = self.s.m.f32(0);
+            let z = self.s.m.cmp(c, pred::OEQ, finite_op, zero);
+            return self.s.m.select(c, z, zero, product);
+        }
+        let product = legacy_product(&mut self.s.m, c, a, b, fast);
+        // A class check somewhere keeps the exact form here; the clean-up
+        // takes the host multiply where no check reads the product.
+        if host && !fast && super::shader_opt() & super::CLASS_CONE_MUL != 0 {
+            self.s.m.note_class_product(product);
+        }
+        product
     }
 
     // ---- lane booleans ----
@@ -17866,69 +18035,35 @@ impl<'a> Lower<'a> {
                 // Bit k of src1 tests class k: signalling NaN, quiet NaN,
                 // -inf, -normal, -denormal, -0, +0, +denormal, +normal, +inf.
                 let f16 = ty == "f16";
-                let x = if f16 {
-                    let Fields::Valu(v) = &inst.fields else {
-                        unreachable!()
+                let native = super::shader_opt() & super::bitcode::opt::IDIOMS != 0;
+                let Fields::Valu(v) = &inst.fields else {
+                    unreachable!()
+                };
+                let x = if f16 || native {
+                    // Classify the encoded bits, including signed zeros, denormals and
+                    // the quiet bit of a NaN. Apply abs/neg without float arithmetic.
+                    let (mut x, sign) = if f16 {
+                        (self.half_src(inst, 0)?, 0x8000)
+                    } else {
+                        let x = self.unmodified_fsrc(inst, 0)?;
+                        (self.as_int(x), 0x8000_0000)
                     };
-                    let mut h = self.half_src(inst, 0)?;
                     if v.abs & 1 != 0 {
-                        let m = self.s.m.i32(0x7FFF);
-                        h = self.s.m.bin(c, Bin::And, h, m);
+                        let m = self.s.m.i32(sign - 1);
+                        x = self.s.m.bin(c, Bin::And, x, m);
                     }
                     if v.neg & 1 != 0 {
-                        let s = self.s.m.i32(0x8000);
-                        h = self.s.m.bin(c, Bin::Xor, h, s);
+                        let sign = self.s.m.i32(sign);
+                        x = self.s.m.bin(c, Bin::Xor, x, sign);
                     }
-                    h
+                    x
                 } else {
                     let x = self.fsrc(inst, 0)?;
                     self.as_int(x)
                 };
                 let mask = self.src(inst, 1)?;
-                let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-                let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
-                    (10, 15, 0x1F, 0x03FF, 0x0200)
-                } else {
-                    (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
-                };
-                let (k_exp, k_sign, k_emax, mant, quiet) = (
-                    k(self, exp_sh),
-                    k(self, sign_sh),
-                    k(self, exp_mask),
-                    k(self, mant_mask),
-                    k(self, quiet_bit),
-                );
-                let e = self.s.m.bin(c, Bin::LShr, x, k_exp);
-                let e = self.s.m.bin(c, Bin::And, e, k_emax);
-                let m = self.s.m.bin(c, Bin::And, x, mant);
-                let neg = self.s.m.bin(c, Bin::LShr, x, k_sign);
-                let zero = k(self, 0);
-                let (e0, emax) = (
-                    self.s.m.cmp(c, pred::EQ, e, zero),
-                    self.s.m.cmp(c, pred::EQ, e, k_emax),
-                );
-                let m0 = self.s.m.cmp(c, pred::EQ, m, zero);
-                let q = self.s.m.bin(c, Bin::And, x, quiet);
-                let q = self.s.m.cmp(c, pred::NE, q, zero);
-                // Positive classes 6-9; negative ones are 11 minus those.
-                let (normal, inf, zero_c, denorm) =
-                    (k(self, 8), k(self, 9), k(self, 6), k(self, 7));
-                let t = self.s.m.select(c, m0, zero_c, denorm);
-                let t = self.s.m.select(c, e0, t, normal);
-                let t = self.s.m.select(c, emax, inf, t);
-                let eleven = k(self, 11);
-                let mirrored = self.s.m.bin(c, Bin::Sub, eleven, t);
-                let is_neg = self.s.m.cmp(c, pred::NE, neg, zero);
-                let t = self.s.m.select(c, is_neg, mirrored, t);
-                let (one, snan) = (k(self, 1), k(self, 0));
-                let nan_class = self.s.m.select(c, q, one, snan);
-                let yes = self.s.m.bool(true);
-                let nan = self.s.m.bin(c, Bin::Xor, m0, yes);
-                let nan = self.s.m.bin(c, Bin::And, nan, emax);
-                let t = self.s.m.select(c, nan, nan_class, t);
-                let bit = self.s.m.bin(c, Bin::LShr, mask, t);
-                let bit = self.s.m.bin(c, Bin::And, bit, one);
-                self.s.m.cmp(c, pred::NE, bit, zero)
+                self.s.m.note_class_input(x);
+                emit_float_class(&mut self.s, c, x, mask, f16, native)
             }
             "f32" | "f16" => {
                 // Always false or true, NaNs included: constants, as for the
@@ -22304,7 +22439,10 @@ pub(in crate::emit) mod int_image_load_tests {
                     | crate::emit::bitcode::opt::IDIOMS
                     | crate::emit::bitcode::opt::GUARDS
                     | crate::emit::bitcode::opt::WIDE
-                    | crate::emit::bitcode::opt::DOM_LOADS),
+                    | crate::emit::bitcode::opt::DOM_LOADS
+                    | crate::emit::FAST_FP
+                    | crate::emit::FAST_MUL_LEGACY
+                    | crate::emit::CLASS_CONE_MUL),
         ));
         let _reset = Reset(old);
         const V: u16 = 256;

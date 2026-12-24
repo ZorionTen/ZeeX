@@ -80,6 +80,7 @@ struct SettingsKeyInputs<'a> {
     no_live_quads: Option<&'a str>,
     host_float_bits: u32,
     host_nvidia: bool,
+    host_is_rdna2: bool,
     shader_opt: u32,
     loop_report: bool,
     mesh_edge_flags: bool,
@@ -171,6 +172,7 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     }
     hash_bytes(hash, &settings.host_float_bits.to_le_bytes());
     hash_bytes(hash, &[u8::from(settings.host_nvidia)]);
+    hash_bytes(hash, &[u8::from(settings.host_is_rdna2)]);
     hash_bytes(hash, &settings.shader_opt.to_le_bytes());
 
     if settings.loop_report {
@@ -233,6 +235,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         host_float_bits: larp_shader::emit::host_float_bits(),
         // NVIDIA graphics stages read user data at rows the driver cannot know.
         host_nvidia: larp_shader::emit::host_nvidia(),
+        host_is_rdna2: larp_shader::emit::host_is_rdna2(),
         shader_opt: larp_shader::emit::shader_opt(),
         loop_report: larp_shader::emit::loop_report(),
         mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),

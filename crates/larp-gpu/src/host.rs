@@ -4334,6 +4334,7 @@ fn create() -> windows::core::Result<Host> {
         let is_amd = desc.as_ref().is_some_and(desc_amd);
         larp_shader::emit::set_host_amd(is_amd);
         let (vendor_id, device_id) = desc.as_ref().map_or((0, 0), |d| (d.VendorId, d.DeviceId));
+        larp_shader::emit::set_host_rdna2(is_amd && larp_shader::emit::rdna2_device(device_id));
         larp_shader::emit::set_host_rx_9000(vendor_id, device_id);
         if is_amd {
             tracing::info!(

@@ -8,6 +8,23 @@ translator optimizer (Sprints 1–8: strips >28 000 static DXIL instructions).
 Target: a clean picture at **≤33.3 ms** median (solid 30), or the largest
 clean subset the optimizer can give.
 
+> **Status 2026-12-24 — optimizer port completed; ghosting paused.**
+> The full VODKA default mask is now in source: `ALL` exact module passes plus
+> `FAST_MUL_LEGACY`, `FAST_FP` and `CLASS_CONE_MUL` on non-AMD hosts; AMD
+> defaults to exact passes and opts fast-math in with `LARP_AMD_FAST_FP=1`.
+> Missing lower hooks are ported (`legacy_product`/`legacy_mul`, float-class
+> lowering and `note_class_*`, fast-fp lowering shortcuts). VODKA 0.9.2
+> gtahub updates were reviewed and the applicable generic optimizer pieces
+> ported: derivative lane-dependence (`1b022a53`), AMD plain-branch rewrite
+> across AMD shaders, and AMD shared-value placement (`values.rs`, plus
+> `LARP_PLACE_VALUES`, RDNA2 host detection and `by_hash::local_lane_masks`).
+> VODKA-fork-only pieces were not ported (`road_normal_gradients`, RR raw,
+> promoted-CBV/lean HB0 changes, ping-pong exchange, ultrawide/RR rules).
+> Visual cleanliness and two-lap performance of the new full default are
+> **unverified**; ghosting is documented in `docs/optimizer-debug-status.md`
+> and paused. The historical notes below describe the earlier bisect phase,
+> not the current default.
+
 ## State at plan time (2026-12-19)
 
 - Branch `vodka-opt` (uncommitted, in `/mnt/d/Projects/ZeeX`):

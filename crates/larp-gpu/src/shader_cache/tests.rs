@@ -90,6 +90,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         no_live_quads: None,
         host_float_bits: 0,
         host_nvidia: true,
+        host_is_rdna2: false,
         shader_opt: 0x7f,
         loop_report: false,
         mesh_edge_flags: false,
@@ -1619,6 +1620,14 @@ fn a_host_float_mode_changes_the_translation_identity() {
 fn host_vendor_changes_both_translation_digests() {
     let base = base_inputs();
     let settings = SettingsKeyInputs { host_nvidia: !base.settings.host_nvidia, ..base.settings };
+    assert_ne!(settings_digest_from(&settings), settings_digest_from(&base.settings));
+    assert_ne!(build_digest(&BuildKeyInputs { settings, ..base }), build_digest(&base));
+}
+
+#[test]
+fn host_rdna2_changes_both_translation_digests() {
+    let base = base_inputs();
+    let settings = SettingsKeyInputs { host_is_rdna2: !base.settings.host_is_rdna2, ..base.settings };
     assert_ne!(settings_digest_from(&settings), settings_digest_from(&base.settings));
     assert_ne!(build_digest(&BuildKeyInputs { settings, ..base }), build_digest(&base));
 }
