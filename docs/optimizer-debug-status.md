@@ -49,8 +49,11 @@ its visual result is **unverified** because the ghosting work is paused.
   fix, AMD plain-branch rewrite, and AMD shared-value placement.
 - No claim is made that this full default is ghost-free. It has not been
   game-verified since the pause.
-- `zx\ZX.exe` remains test build `2026.12.24.01`; `.bak` is known-good
-  `2026.12.14.01`.
+- `zx\ZX.exe` is test build `2026.12.24.02` (complete VODKA default,
+  visual/performance unverified; first launch rekeys and rebuilds the shader
+  and pipeline caches); `.bak` is known-good `2026.12.14.01`.
+- Build `2026.12.24.02` is at `/tmp/opencode/ZX-2026.12.24.02.exe`
+  (sha256 starts `1444479335249e4a`).
 
 ## If resumed
 
