@@ -4,6 +4,16 @@ Status: **paused by request; ghosting is not fixed or fully explained.**
 The complete VODKA-inspired optimizer port was finished in source separately;
 its visual result is **unverified** because the ghosting work is paused.
 
+## Hair artifact fixed (2026-12-24, build 2026.12.24.03)
+
+The separate hair / strand corruption and the 40 compute host-pipeline refusals
+were traced to cross-block `REUSE` merging `dx.op.legacyF16ToF32` and
+`dx.op.legacyF32ToF16` conversions. The optimizer now keeps those two legacy
+conversion intrinsics block-local (local CSE still applies); all other pure
+values keep cross-block reuse. Isolated D3D12 creation: 40/40 refused pipelines
+now compile. The build renders hair clean with zero pipeline refusals and zero
+dropped draws. Ghosting is still present and remains the open issue below.
+
 ## Confirmed observations
 
 - Known-good pre-optimizer build `2026.12.14.01` (`zx\ZX.exe.bak` dump
@@ -49,11 +59,12 @@ its visual result is **unverified** because the ghosting work is paused.
   fix, AMD plain-branch rewrite, and AMD shared-value placement.
 - No claim is made that this full default is ghost-free. It has not been
   game-verified since the pause.
-- `zx\ZX.exe` is test build `2026.12.24.02` (complete VODKA default,
-  visual/performance unverified; first launch rekeys and rebuilds the shader
-  and pipeline caches); `.bak` is known-good `2026.12.14.01`.
-- Build `2026.12.24.02` is at `/tmp/opencode/ZX-2026.12.24.02.exe`
-  (sha256 starts `1444479335249e4a`).
+- `zx\ZX.exe` is test build `2026.12.24.03` (complete VODKA default with
+  block-local legacy f16 conversions; hair clean and no pipeline refusals/drops
+  in 2026-12-24 validation, ghosting still present); `.bak` is known-good
+  `2026.12.14.01`.
+- Build `2026.12.24.03` is at `/tmp/opencode/ZX-2026.12.24.03.exe`
+  (sha256 starts `55944378e861d309`).
 
 ## If resumed
 

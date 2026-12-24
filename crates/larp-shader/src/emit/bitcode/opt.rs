@@ -7313,7 +7313,20 @@ impl Module {
                         consts: &self.consts,
                         fast_fp: self.fast_fp,
                     };
-                    let keep_local = match cfg.cse {
+                    // Cross-block reuse of the legacy half conversions makes the
+                    // optimized module draw every strand of hair as spikes and
+                    // the NVIDIA compiler refuse the 40 strand compute pipelines
+                    // (nvgpucomp64 AV on CreateComputePipelineState). Keep these
+                    // conversions local to their block; other pure values still
+                    // reuse across dominating blocks.
+                    let f16_convert = match &self.insts[i as usize].op {
+                        Op::Call(f, _) => {
+                            let name = self.funcs[*f as usize].name.as_str();
+                            name == "dx.op.legacyF16ToF32" || name == "dx.op.legacyF32ToF16"
+                        }
+                        _ => false,
+                    };
+                    let keep_local = f16_convert || match cfg.cse {
                         CseScope::AllCrossBlock => false,
                         CseScope::LocalLaneMasks => self.is_lane_mask(i),
                         CseScope::NoFixedCrossBlock => {
@@ -19735,5 +19748,62 @@ mod pr3145_tests {
         let V::Inst(abs_uid) = abs_u else { unreachable!() };
         assert!(!facts.uni[deriv_uid as usize], "DerivFineX must not be marked wave-uniform");
         assert!(facts.uni[abs_uid as usize], "FAbs of uniform value must stay wave-uniform");
+    }
+
+    #[test]
+    fn legacy_f16_conversions_reuse_only_within_a_block() {
+        for (name, code) in [
+            ("dx.op.legacyF16ToF32", 131i64),
+            ("dx.op.legacyF32ToF16", 130i64),
+        ] {
+            let count_calls = |m: &Module| {
+                m.blocks
+                    .iter()
+                    .flat_map(|b| b.body.iter())
+                    .filter(|&&id| {
+                        matches!(
+                            &m.insts[id as usize].op,
+                            Op::Call(f, args)
+                                if m.funcs[*f as usize].name == name
+                                    && m.int_value(args[0]) == Some(code)
+                        )
+                    })
+                    .count()
+            };
+            let mut build = |same_block: bool| {
+                let mut m = Module::default();
+                let i32t = m.int(32);
+                let f32t = m.float();
+                let void = m.void();
+                let result = if code == 131 { f32t } else { i32t };
+                let fty = m.func_ty(result, vec![i32t, i32t]);
+                m.ptr(fty);
+                let conv = m.function(name, fty, Some(Attr::ReadNone), false);
+                let main_ty = m.func_ty(void, vec![]);
+                m.ptr(main_ty);
+                m.function("main", main_ty, None, true);
+                let a = m.new_block();
+                let b = m.new_block();
+                let x = m.i32(7);
+                let op = m.i32(code as u32);
+                let out = m.global("out", result, 3);
+                let first = m.call(a, conv, vec![op, x]);
+                m.store(a, out, first);
+                if same_block {
+                    let second = m.call(a, conv, vec![op, x]);
+                    m.store(a, out, second);
+                    m.terminate(a, Term::Ret);
+                } else {
+                    m.terminate(a, Term::Br(b));
+                    let second = m.call(b, conv, vec![op, x]);
+                    m.store(b, out, second);
+                    m.terminate(b, Term::Ret);
+                }
+                m.optimise(REUSE);
+                count_calls(&m)
+            };
+            assert_eq!(build(true), 1, "{name} should reuse within its block");
+            assert_eq!(build(false), 2, "{name} must not reuse across blocks");
+        }
     }
 }
