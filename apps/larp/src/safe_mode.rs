@@ -2,7 +2,8 @@
 //! `LARP_SAFE_STRICT=1`): a start with the optional pieces that are the
 //! usual suspects in a crash loop turned off, and with conservative
 //! budgets, so a title that crashed with them can be told from one that
-//! cannot start here at all.
+//! cannot start here at all. Safe Mode is explicit only and is never
+//! triggered automatically.
 //!
 //! [`plan`] is pure: it decides the overrides, budgets and console from
 //! what was asked and what the command line already gave, so every choice
@@ -11,9 +12,7 @@
 //! or the title reads the environment, and prints the banner that also
 //! goes to `play.log`.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use crate::Console;
 
@@ -57,17 +56,6 @@ pub struct Plan {
     pub left_alone: Vec<(&'static str, &'static str)>,
     /// The command line's choices, for the banner's "the command line's".
     pub given: Given,
-    /// Safe Mode is on because the previous run of this executable did not
-    /// exit cleanly (the crash marker in the cache).
-    pub from_previous_crash: bool,
-}
-
-impl Plan {
-    /// Says the run is safe because the previous run left a crash marker.
-    pub fn from_previous_crash(mut self) -> Self {
-        self.from_previous_crash = true;
-        self
-    }
 }
 
 /// `LARP_SAFE_MODE` and `LARP_SAFE_STRICT` as booleans: `1`, `true`, `on`
@@ -102,9 +90,6 @@ pub fn pipelines_dir(cache_dir: &Path) -> PathBuf {
     cache_dir.join("safe-pipelines")
 }
 
-/// The crash marker's file name in the cache.
-const MARKER_FILE: &str = "safe-mode.marker";
-
 /// Console control event codes that mean a person is closing or logging off
 /// the console the run was started from, or the system is shutting down.
 const CTRL_C_EVENT: u32 = 0;
@@ -113,9 +98,10 @@ const CTRL_CLOSE_EVENT: u32 = 2;
 const CTRL_LOGOFF_EVENT: u32 = 5;
 const CTRL_SHUTDOWN_EVENT: u32 = 6;
 
-/// Whether `ctrl_type` is a console control event that should clear the crash
-/// marker before Windows ends the process.
-pub fn console_event_marker_action(ctrl_type: u32) -> bool {
+/// Whether `ctrl_type` is a console control event on which the console
+/// control handler runs the orderly-shutdown hooks before Windows ends the
+/// process.
+pub fn console_event_orderly_shutdown(ctrl_type: u32) -> bool {
     matches!(
         ctrl_type,
         CTRL_C_EVENT
@@ -126,251 +112,52 @@ pub fn console_event_marker_action(ctrl_type: u32) -> bool {
     )
 }
 
-/// The marker path the console control handler removes. Set once when an
-/// executing run arms its marker; the handler only reads it (lock-free after
-/// the first set) and calls `remove_file`.
-#[cfg(windows)]
-static CONSOLE_MARKER_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// Installs [`console_ctrl_handler`] once for the process, and has a preload
+/// run (`LARP_PRELOAD=1`) run the orderly-shutdown hooks before it exits
+/// without returning from `run`. Off Windows there is no console control
+/// handler to install.
+pub fn install_console_ctrl_handler() {
+    larp_gpu::pipeline::on_preload_exit(larp_hle::modules::lifecycle::run_orderly_shutdown_hooks);
+    #[cfg(windows)]
+    {
+        use std::sync::Once;
 
-/// The identity of the executable a crash marker belongs to: its path, size
-/// and modification time. An update that changes any of them makes an older
-/// marker stale, so a fixed title is not forced into Safe Mode by a marker
-/// from before the fix.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Executable {
-    pub path: PathBuf,
-    pub size: u64,
-    /// Nanoseconds since the Unix epoch, when the filesystem gives one.
-    pub modified: Option<u128>,
-}
-
-impl Executable {
-    /// The identity of `exe` now, with its path made absolute and resolved
-    /// where the filesystem allows it.
-    pub fn of(exe: &Path) -> std::io::Result<Self> {
-        let path = std::fs::canonicalize(exe)
-            .or_else(|_| std::path::absolute(exe))
-            .unwrap_or_else(|_| exe.to_path_buf());
-        let metadata = std::fs::metadata(&path)?;
-        let modified = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|age| age.as_nanos());
-        Ok(Self {
-            path,
-            size: metadata.len(),
-            modified,
-        })
-    }
-}
-
-/// The marker's text: a format line, then the executable identity, one
-/// key per line. `None` for a path this format cannot carry.
-fn marker_text(exe: &Executable) -> Option<String> {
-    let path = exe.path.to_str()?;
-    if path.contains(['\n', '\r']) {
-        return None;
-    }
-    let modified = exe
-        .modified
-        .map_or_else(|| "none".to_owned(), |nanos| nanos.to_string());
-    Some(format!(
-        "larp-safe-mode-marker=1\npath={path}\nsize={}\nmodified={modified}\n",
-        exe.size
-    ))
-}
-
-/// Parses [`marker_text`]. Every line it needs must be there once: a
-/// truncated file, a partial write, or anything else gives `None`, which
-/// the caller treats as no marker rather than as a crash.
-fn parse_marker(text: &str) -> Option<Executable> {
-    let mut lines = text.lines();
-    if lines.next()? != "larp-safe-mode-marker=1" {
-        return None;
-    }
-    let (mut path, mut size, mut modified) = (None, None, None);
-    for line in lines.filter(|line| !line.is_empty()) {
-        let (key, value) = line.split_once('=')?;
-        match key {
-            "path" if path.is_none() => path = Some(PathBuf::from(value)),
-            "size" if size.is_none() => size = Some(value.parse::<u64>().ok()?),
-            "modified" if modified.is_none() => {
-                modified = Some(if value == "none" {
-                    None
-                } else {
-                    Some(value.parse::<u128>().ok()?)
-                });
+        static INSTALLED: Once = Once::new();
+        INSTALLED.call_once(|| {
+            // SAFETY: `console_ctrl_handler` is a valid process-lifetime console
+            // control handler.
+            let installed = unsafe {
+                windows_sys::Win32::System::Console::SetConsoleCtrlHandler(
+                    Some(console_ctrl_handler),
+                    1,
+                )
+            };
+            if installed == 0 {
+                tracing::warn!("safe mode: console control handler not installed");
             }
-            _ => return None,
-        }
-    }
-    Some(Executable {
-        path: path?,
-        size: size?,
-        modified: modified?,
-    })
-}
-
-/// The marker's path in the cache.
-pub fn marker_path(cache_dir: &Path) -> PathBuf {
-    cache_dir.join(MARKER_FILE)
-}
-
-/// A crash marker for one executable in a cache. Written before the title
-/// starts and removed when `run` returns; a process that is killed leaves
-/// it, and the next start of the same executable asks for one Safe Mode
-/// run.
-#[derive(Clone)]
-pub struct CrashMarker {
-    path: PathBuf,
-    exe: Executable,
-}
-
-impl CrashMarker {
-    /// The marker for `exe` under `cache_dir`; `None` when the executable
-    /// cannot be identified (the run then starts without one).
-    pub fn new(cache_dir: &Path, exe: &Path) -> Option<Self> {
-        Executable::of(exe).ok().map(|exe| Self {
-            path: marker_path(cache_dir),
-            exe,
-        })
-    }
-
-    /// Takes the marker a previous run may have left. `true` only when it
-    /// names this exact executable: a forced termination, so Safe Mode is
-    /// asked for once. A marker from an older build, or one that is
-    /// truncated or corrupt, is removed and gives `false`; the marker is
-    /// removed in every case it is read.
-    pub fn take_previous(&self) -> bool {
-        let Ok(text) = std::fs::read_to_string(&self.path) else {
-            return false;
-        };
-        let current = parse_marker(&text).is_some_and(|previous| previous == self.exe);
-        self.clear();
-        current
-    }
-
-    /// Writes the marker for this run, atomically: a temporary file in the
-    /// same folder, synced, then renamed over the marker. A partial write
-    /// is therefore never at the marker's path; a stale temporary file is
-    /// never read.
-    fn arm(&self) {
-        let Some(text) = marker_text(&self.exe) else {
-            tracing::warn!(
-                "safe mode: crash marker not written: the executable path cannot be stored"
-            );
-            return;
-        };
-        if let Err(error) = write_atomic(&self.path, &text) {
-            tracing::warn!(
-                "safe mode: crash marker {} not written ({error})",
-                self.path.display()
-            );
-        }
-    }
-
-    /// Both orderly title shutdown and preload completion bypass the return from run().
-    pub fn arm_for_run(&self) {
-        use larp_hle::modules::lifecycle;
-
-        self.arm();
-        #[cfg(windows)]
-        {
-            let _ = CONSOLE_MARKER_PATH.set(self.path.clone());
-            install_console_ctrl_handler();
-        }
-        let marker = self.clone();
-        lifecycle::on_orderly_shutdown(Box::new(move || marker.clear()));
-        larp_gpu::pipeline::on_preload_exit(lifecycle::run_orderly_shutdown_hooks);
-    }
-
-    /// Removes the marker: after a clean return from `run`, and again when
-    /// an orderly shutdown begins, before `TerminateProcess` skips the
-    /// cleanup after `run` returns. Removing a marker that is already gone
-    /// is not an error.
-    pub fn clear(&self) {
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(
-                "safe mode: crash marker {} not removed ({error})",
-                self.path.display()
-            ),
-        }
+        });
     }
 }
 
-/// Installs [`console_ctrl_handler`] once for the process.
-#[cfg(windows)]
-fn install_console_ctrl_handler() {
-    use std::sync::Once;
-
-    static INSTALLED: Once = Once::new();
-    INSTALLED.call_once(|| {
-        // SAFETY: `console_ctrl_handler` is a valid process-lifetime console
-        // control handler.
-        let installed = unsafe {
-            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(
-                Some(console_ctrl_handler),
-                1,
-            )
-        };
-        if installed == 0 {
-            tracing::warn!("safe mode: console control handler not installed");
-        }
-    });
-}
-
-/// Clears the crash marker when the console window is closed or the session
-/// ends. The title has no quit option in its menus: people exit by closing the
-/// game's window or the console that started it. Closing the game window runs
-/// the title's orderly shutdown (`lifecycle::end`), whose hooks clear the
-/// marker. Closing the console sends `CTRL_CLOSE_EVENT` (or logoff/shutdown
-/// events): Windows ends the process without the orderly shutdown, so the
-/// marker would survive and the next launch would start Safe Mode windowed.
-/// Clear it here first, then run the orderly-shutdown hooks best-effort (they
-/// are idempotent, so a window close racing this thread runs them once), then
-/// return FALSE so Windows' default handling still ends the process. The
-/// pipeline cache is not saved from here: the box may be closing for good,
-/// and a window-close path through `lifecycle::end` writes it already — two
-/// writers on the same cache files would be worse than a stale cache. The
-/// handler must not panic across the FFI boundary or take locks that could
-/// deadlock: it reads the marker path from a static and removes it without
-/// tracing.
+/// Runs the title's orderly-shutdown hooks when the console window is closed
+/// or the session ends. The title has no quit option in its menus: people
+/// exit by closing the game's window or the console that started it. Closing
+/// the game window runs the title's orderly shutdown (`lifecycle::end`).
+/// Closing the console sends `CTRL_CLOSE_EVENT` (or logoff/shutdown events):
+/// Windows ends the process without the orderly shutdown, so run the hooks
+/// here best-effort (they are idempotent, so a window close racing this
+/// thread runs them once), then return FALSE so Windows' default handling
+/// still ends the process. The pipeline cache is not saved from here: the box
+/// may be closing for good, and a window-close path through `lifecycle::end`
+/// writes it already — two writers on the same cache files would be worse
+/// than a stale cache. The handler must not panic across the FFI boundary or
+/// take locks that could deadlock.
 #[cfg(windows)]
 unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
-    if console_event_marker_action(ctrl_type) {
-        if let Some(path) = CONSOLE_MARKER_PATH.get() {
-            let _ = std::fs::remove_file(path);
-        }
+    if console_event_orderly_shutdown(ctrl_type) {
         let _ = std::panic::catch_unwind(larp_hle::modules::lifecycle::run_orderly_shutdown_hooks);
-        // A panicking hook must not leave the marker behind.
-        if let Some(path) = CONSOLE_MARKER_PATH.get() {
-            let _ = std::fs::remove_file(path);
-        }
     }
     0 // FALSE: let the default handler terminate the process.
-}
-
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    // The cache's own writes are checked the same way `cache_subdir` checks
-    // them: a marker never creates a folder inside the source tree.
-    larp_core::ensure_outside_repo(dir).map_err(std::io::Error::other)?;
-    std::fs::create_dir_all(dir)?;
-    let temp = dir.join(format!(".{MARKER_FILE}.{}.tmp", std::process::id()));
-    let written = (|| {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    written
 }
 
 /// The overrides a Safe Mode start makes. `strict` implies `safe`.
@@ -391,7 +178,6 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             overrides: Vec::new(),
             left_alone: Vec::new(),
             given,
-            from_previous_crash: false,
         };
     }
 
@@ -461,7 +247,6 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
         overrides,
         left_alone,
         given,
-        from_previous_crash: false,
     }
 }
 
@@ -491,15 +276,10 @@ pub fn banner(plan: &Plan) -> String {
     }
     let mut text = String::new();
     text.push_str(if plan.strict {
-        "SAFE MODE (strict): crash-recovery overrides for this run only\n"
+        "SAFE MODE (strict): conservative overrides for this run only\n"
     } else {
-        "SAFE MODE: crash-recovery overrides for this run only\n"
+        "SAFE MODE: conservative overrides for this run only\n"
     });
-    if plan.from_previous_crash {
-        text.push_str(
-            "  reason                        the previous run of this executable ended without a clean exit (crash marker)\n",
-        );
-    }
     for o in &plan.overrides {
         let shown = if o.value.is_empty() {
             format!("{}=", o.var)
@@ -726,135 +506,8 @@ mod tests {
         assert_eq!(env_flags(None, None), (false, false));
     }
 
-    /// A folder of this test's own, removed at the end.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "larp-safe-mode-marker-{name}-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("the test folder");
-            Self(dir)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn write_exe(dir: &Path, bytes: &[u8]) -> PathBuf {
-        let exe = dir.join("game_scarlett_master.exe");
-        std::fs::write(&exe, bytes).expect("the test executable");
-        exe
-    }
-
     #[test]
-    fn a_clean_exit_clears_the_crash_marker() {
-        let dir = Scratch::new("clean");
-        let exe = write_exe(dir.path(), b"build 1");
-        // The cache folder is made by the first marker write.
-        let cache = dir.path().join("cache");
-        let marker = CrashMarker::new(&cache, &exe).expect("a marker");
-        marker.arm();
-        assert!(marker.path.exists(), "armed before the title starts");
-        marker.clear();
-        assert!(!marker.path.exists(), "removed on a clean return");
-        assert!(
-            !marker.take_previous(),
-            "nothing is left to ask for safe mode"
-        );
-    }
-
-    #[test]
-    fn preload_exit_only_clears_the_marker_on_success() {
-        // Run the real process exit in a child, with its own shutdown hooks.
-        let exe = std::env::current_exe().unwrap();
-        if let Some(cache) = std::env::var_os("TEST_PRELOAD_MARKER_DIR") {
-            let cache = PathBuf::from(cache);
-            let marker = CrashMarker::new(&cache, &exe).unwrap();
-            marker.arm_for_run();
-            assert!(marker.path.exists());
-            if cache.ends_with("interrupted") {
-                std::process::exit(17);
-            }
-            larp_gpu::pipeline::preload_done(0);
-        }
-
-        let dir = Scratch::new("preload");
-        for (case, code) in [("interrupted", 17), ("complete", 0)] {
-            let cache = dir.path().join(case);
-            let status = std::process::Command::new(&exe)
-                .args([
-                    "--exact",
-                    "safe_mode::tests::preload_exit_only_clears_the_marker_on_success",
-                ])
-                .env("TEST_PRELOAD_MARKER_DIR", &cache)
-                .status()
-                .unwrap();
-            assert_eq!(status.code(), Some(code));
-            assert!(cache.is_dir(), "the child armed the marker");
-            let next = CrashMarker::new(&cache, &exe).unwrap();
-            assert_eq!(next.path.exists(), code != 0);
-            assert_eq!(next.take_previous(), code != 0);
-        }
-    }
-
-    #[test]
-    fn a_forced_termination_asks_for_exactly_one_safe_start() {
-        let dir = Scratch::new("killed");
-        let exe = write_exe(dir.path(), b"build 1");
-        let running = CrashMarker::new(dir.path(), &exe).expect("a marker");
-        running.arm();
-        // The process is killed: nothing clears the marker.
-        drop(running);
-
-        let next = CrashMarker::new(dir.path(), &exe).expect("a marker");
-        assert!(next.take_previous(), "the next start is Safe Mode");
-        assert!(!next.path.exists(), "the marker is consumed");
-        assert!(!next.take_previous(), "only one start is forced");
-    }
-
-    #[test]
-    fn an_orderly_close_clears_the_marker_before_the_next_launch() {
-        let dir = Scratch::new("orderly-close");
-        let exe = write_exe(dir.path(), b"build 1");
-        let cache = dir.path().join("cache");
-        let marker = CrashMarker::new(&cache, &exe).expect("a marker");
-        marker.arm();
-        assert!(marker.path.exists(), "armed before the title starts");
-
-        // What an orderly title close does before it ends the process: the
-        // launcher registers this very hook (`main.rs`), and the shutdown
-        // runs it before `TerminateProcess` skips the cleanup after `run`
-        // returns. A normal window close must not force Safe Mode on the
-        // next launch.
-        let registered = marker.clone();
-        larp_hle::modules::lifecycle::on_orderly_shutdown(Box::new(move || registered.clear()));
-        larp_hle::modules::lifecycle::run_orderly_shutdown_hooks();
-        assert!(
-            !marker.path.exists(),
-            "removed when the orderly shutdown begins"
-        );
-
-        // The relaunch (or any next start) reads no marker: it starts plain.
-        let relaunched = CrashMarker::new(&cache, &exe).expect("a marker");
-        assert!(
-            !relaunched.take_previous(),
-            "a normal close does not ask for Safe Mode"
-        );
-    }
-
-    #[test]
-    fn console_events_that_end_the_console_clear_the_marker() {
+    fn console_events_that_end_the_console_run_orderly_shutdown() {
         for event in [
             CTRL_C_EVENT,
             CTRL_BREAK_EVENT,
@@ -862,114 +515,11 @@ mod tests {
             CTRL_LOGOFF_EVENT,
             CTRL_SHUTDOWN_EVENT,
         ] {
-            assert!(console_event_marker_action(event), "event {event}");
+            assert!(console_event_orderly_shutdown(event), "event {event}");
         }
-        assert!(!console_event_marker_action(3), "unknown event 3");
+        assert!(!console_event_orderly_shutdown(3), "unknown event 3");
         for event in [4, 7, u32::MAX] {
-            assert!(!console_event_marker_action(event), "event {event}");
+            assert!(!console_event_orderly_shutdown(event), "event {event}");
         }
-    }
-
-    #[test]
-    fn an_updated_executable_invalidates_an_old_marker() {
-        let dir = Scratch::new("updated");
-        let exe = write_exe(dir.path(), b"old build");
-        let old = CrashMarker::new(dir.path(), &exe).expect("a marker");
-        old.arm();
-
-        // A new build: same path, other size (and usually other time).
-        std::fs::write(&exe, b"new build with a different size").expect("the updated executable");
-        let updated = CrashMarker::new(dir.path(), &exe).expect("a marker");
-        assert!(!updated.take_previous(), "an older build's marker is stale");
-        assert!(!updated.path.exists(), "the stale marker is cleared");
-
-        // A marker for another executable at the same cache path is stale too.
-        let other = dir.path().join("other.exe");
-        std::fs::write(&other, b"same bytes").expect("the other executable");
-        let other_marker = CrashMarker::new(dir.path(), &other).expect("a marker");
-        other_marker.arm();
-        let current = CrashMarker::new(dir.path(), &exe).expect("a marker");
-        assert!(
-            !current.take_previous(),
-            "another executable's marker is stale"
-        );
-        assert!(!current.path.exists(), "the stale marker is cleared");
-    }
-
-    #[test]
-    fn partial_and_corrupt_markers_are_ignored_and_cleared() {
-        let dir = Scratch::new("partial");
-        let exe = write_exe(dir.path(), b"build 1");
-        let marker = CrashMarker::new(dir.path(), &exe).expect("a marker");
-        for text in [
-            "",
-            "larp-safe-mode-marker=1\n",
-            "larp-safe-mode-marker=1\npath=C:\\game.exe\nsize=12\n",
-            "larp-safe-mode-marker=2\npath=C:\\game.exe\nsize=12\nmodified=3\n",
-            "larp-safe-mode-marker=1\npath=C:\\game.exe\nsize=not-a-number\nmodified=3\n",
-            "larp-safe-mode-marker=1\npath=C:\\game.exe\nsize=12\nmodified=3\nextra=4\n",
-            "not a marker at all\n",
-        ] {
-            std::fs::write(&marker.path, text).expect("the test marker");
-            assert!(!marker.take_previous(), "treated as absent: {text:?}");
-            assert!(!marker.path.exists(), "cleared: {text:?}");
-        }
-    }
-
-    #[test]
-    fn marker_writes_are_atomic_and_replace_an_older_marker() {
-        let dir = Scratch::new("atomic");
-        let exe = write_exe(dir.path(), b"build 1");
-        let marker = CrashMarker::new(dir.path(), &exe).expect("a marker");
-        marker.arm();
-        let first = std::fs::read_to_string(&marker.path).expect("the marker");
-        assert_eq!(parse_marker(&first), Some(marker.exe.clone()), "{first}");
-        marker.arm();
-        let second = std::fs::read_to_string(&marker.path).expect("the marker");
-        assert_eq!(parse_marker(&second), Some(marker.exe.clone()), "{second}");
-        let temporary: Vec<_> = std::fs::read_dir(dir.path())
-            .expect("the test folder")
-            .flatten()
-            .filter(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                name.contains(MARKER_FILE) && name.ends_with(".tmp")
-            })
-            .collect();
-        assert!(temporary.is_empty(), "a temporary write was left behind");
-
-        // A partial temp file from a killed writer is not the marker.
-        let partial = dir
-            .path()
-            .join(format!(".{MARKER_FILE}.{}.tmp", std::process::id()));
-        std::fs::write(&partial, "larp-safe-mode-marker=1\npath=half").expect("the partial file");
-        marker.clear();
-        assert!(
-            !marker.take_previous(),
-            "a partial temporary file is never read as the marker"
-        );
-    }
-
-    #[test]
-    fn a_marker_is_never_written_inside_the_source_tree() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("safe-mode-marker-never-made");
-        let marker = CrashMarker {
-            path: marker_path(&dir),
-            exe: Executable {
-                path: PathBuf::from("game.exe"),
-                size: 1,
-                modified: None,
-            },
-        };
-        marker.arm();
-        assert!(!dir.exists(), "the marker policy refused the source tree");
-    }
-
-    #[test]
-    fn a_previous_crash_is_named_in_the_banner() {
-        let plan = safe_plan().from_previous_crash();
-        assert!(plan.from_previous_crash);
-        let text = banner(&plan);
-        assert!(text.contains("previous run"), "{text}");
-        assert!(text.contains("crash marker"), "{text}");
     }
 }

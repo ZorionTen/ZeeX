@@ -182,7 +182,8 @@ enum Command {
         card_budget: Option<u64>,
         /// Crash recovery: no mods, no MFG Unlocker, no frame generation,
         /// windowed, a separate pipeline cache, and conservative budgets.
-        /// Also `LARP_SAFE_MODE=1`.
+        /// Explicit only: never triggered automatically. Also
+        /// `LARP_SAFE_MODE=1`.
         #[arg(long)]
         safe: bool,
         /// `--safe` and no upscaler and no replacement shaders. Also
@@ -338,6 +339,10 @@ fn main() -> Result<()> {
             safe_strict,
             title_args,
         } => {
+            // The console control handler runs the orderly-shutdown hooks if
+            // the console closes or the session ends before `run` returns.
+            // A preload run's exit also drains those hooks.
+            safe_mode::install_console_ctrl_handler();
             // A launcher's start (`LARP_NO_CONSOLE=1`) has a console window of
             // its own from the detached spawn: it goes now, before anything
             // that can create a window of ours. A start from someone's cmd keeps
@@ -351,32 +356,19 @@ fn main() -> Result<()> {
             // before the settings menu's choices (which read and write the
             // environment), the advisor, the mods, or the title. Budgets
             // and a console given on the command line are kept; the plan
-            // carries the values in effect either way.
-            //
-            // The crash marker from an unclean previous run is read and
-            // consumed here, before the title: it forces Safe Mode once for
-            // this exact executable. A marker from another build, or a
-            // truncated/corrupt one, is cleared and does not.
+            // carries the values in effect either way. Safe Mode is
+            // explicit only: this never triggers it automatically.
             let cache_dir = larp_core::Config::load()?.cache_dir;
-            let marker = execute
-                .then(|| safe_mode::CrashMarker::new(&cache_dir, &exe))
-                .flatten();
-            let previous_crash = marker
-                .as_ref()
-                .is_some_and(safe_mode::CrashMarker::take_previous);
             let (env_safe, env_strict) = safe_mode::from_env();
-            let safe_requested = safe || safe_strict || env_safe || env_strict || previous_crash;
+            let safe_requested = safe || safe_strict || env_safe || env_strict;
             let strict_requested = safe_strict || env_strict;
             let (console, stream_budget, card_budget) = if safe_requested {
-                let mut plan = safe_mode::plan(
+                let plan = safe_mode::plan(
                     safe_requested,
                     strict_requested,
                     &cache_dir,
                     safe_mode::Given { console, stream_budget, card_budget },
                 );
-                if previous_crash {
-                    plan = plan.from_previous_crash();
-                }
                 safe_mode::apply(&plan);
                 (plan.console, plan.stream_budget, plan.card_budget)
             } else {
@@ -414,16 +406,6 @@ fn main() -> Result<()> {
                 );
                 mods::load_all(host);
             }
-            // Armed only for an executing run; `run` returning (Ok or Err)
-            // is a clean exit, so the marker goes. A killed process leaves
-            // it for the next start. An orderly title close ends the process
-            // through `TerminateProcess`, which skips the cleanup after `run`
-            // returns, so the clear is also registered to run when the
-            // shutdown begins: a normal window close must not force Safe
-            // Mode on the next launch.
-            if let Some(marker) = &marker {
-                marker.arm_for_run();
-            }
             let result = run::run(
                 &exe,
                 unimplemented,
@@ -434,9 +416,6 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             );
-            if let Some(marker) = &marker {
-                marker.clear();
-            }
             result
         }
         Command::Recommend { exe, apply } => {
