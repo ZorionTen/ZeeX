@@ -1,0 +1,128 @@
+# Port backlog — VODKA 0.9.2 + PengVIn 0.3.2 (2026-12-25)
+
+Current ZeeX state: branch `vodka-opt` at `9ad8117c`, clean 2-lap
+**41.1 ms / 24.3 fps / ~6,882 draws**, 0 pipeline refusals, 0 dropped draws.
+Target: VODKA **34.8 ms**, goal **≤33.3 ms**. GPU is **98–99% busy**, so
+GPU-work and VRAM-residency cuts come before CPU-only work.
+
+References checked:
+
+- VODKA **0.9.2**, commit `330ec304` — GTA Hub mirrors (`QinXin121899/...`,
+  `Vietcong/...`) still point here; no newer commit exists.
+- PengVIn **0.3.2 hotfix**, commit `d3d6687c` — GTA Hub mirror
+  `Panzanella/PengVIn` matches Radicle head.
+- ZeeX `vodka-opt` `9ad8117c` includes the complete VODKA generic DXIL
+  optimizer and the block-local legacy-f16 REUSE fix.
+
+Ghosting is a separate paused issue and is not part of this backlog.
+
+## Tier 1 — GPU work / VRAM (do first)
+
+1. **Early-Z recovery — `LARP_EARLY_DEPTH_RECOVER`**
+   - VODKA `larp-shader/src/emit/shader.rs:1691`, enabled by default.
+   - Recovers `EARLY_DEPTH` for eligible pixel shaders; ZeeX only has the
+     conservative base flag (`lower.rs` ~6621).
+   - Small shader-side port, low risk, pure GPU saving. **High value / low effort.**
+
+2. **Native f16 narrowing — `LARP_F16_NATIVE`**
+   - VODKA `larp-shader/src/emit/f16native.rs` (+ existing `f16_bits` hook).
+   - Replaces 43-op f32→f16 emulation with bit-exact 19–24-op form; supports
+     `report`/`1`/`0`. VODKA default on; ZeeX lacks the file/switch.
+   - Directly relevant to hair/f16-heavy shaders. Verify the block-local
+     legacy-f16 REUSE fix and hair output after porting. **High value / medium.**
+
+3. **Mesh-exact counts — `LARP_MESH_EXACT` / `meshcounts.rs`**
+   - VODKA `larp-shader/src/emit/meshexact.rs`, `meshcounts.rs`.
+   - Reports actual mesh output counts instead of declared maxima, reducing
+     over-drawn mesh amplification. VODKA default on; absent in ZeeX.
+   - Modes `report`/`verify` give before/after checks. **Medium-high / medium.**
+
+4. **Barrier coalescing — `LARP_TRANSITION_RUNS`, `LARP_COALESCE_LIST_BARRIERS`, `LARP_BARRIER_MERGE`**
+   - VODKA `larp-gpu/src/barriers.rs`; combines adjacent texture transitions
+     and compatible barriers per command list, with depth/color-pair care.
+   - Targets GPU bubbles on a 98–99% busy card. Medium-large change; preserve
+     VODKA's split-barrier and depth-twin correctness rules. **Medium-high / medium-high risk.**
+
+5. **Ray-tracing VRAM compaction and slabs — `LARP_RT_COMPACT_PREBUILT`, `LARP_RT_COMPACT_MOST`, `LARP_RT_SLAB_HEAPS`, `LARP_RT_TRANSIENT_POOL`**
+   - VODKA `rt.rs` / `rt/`; changelog 0.7.7: peak RT **391 vs 729 MB**,
+     card median −917 MB, 0 VRAM-pressure events vs 11; 0.9.0 adds dedicated
+     4 MiB RT slabs and stale-table release.
+   - ZeeX has host-side clone/compact but none of these switches. Useful if
+     RT is active; cuts VRAM eviction stalls. **Medium-high / medium.**
+
+6. **Paired shadow lanes — `LARP_PAIRED_SHADOWS`**
+   - VODKA `larp-shader/src/emit/widen_tests.rs:169`,
+     `emit/by_hash/whole.rs:36`; lane-pair classifier/shadows.
+   - Shadow-shader wave efficiency; verify NVIDIA Wave32 behavior and visuals.
+     **Medium / small-medium.**
+
+7. **Promoted bindings / native root promotion — `LARP_PROMOTE_BINDINGS`**
+   - VODKA `larp-gpu/src/pipeline/host.rs`, `draw.rs`, `shader_replace.rs`,
+     etc.; binds eligible resources as root CBV/SRV/UAV instead of descriptor
+     tables. VODKA 0.7.2 "GPU and shader performance"; 0.9.0 "batched promoted
+     descriptor reads".
+   - ZeeX has none of `promoted_cbvs/srvs/table_*` sidecars or root-binding
+     runtime. Needs the 4 promoted compute replacement shaders
+     (`2dc364df5d3278b8`, `34fb51b8a0312e82`, `940c2635dc1312f4`,
+     `f0c91b4d2578f5bf`), their sidecars, and the **lean-HB0 guard**
+     (`2f03a2df10503cef` = `CS_DepthProcessingHBO`, `9991e29feaa26e3e`).
+   - Largest strategic port; highest layout/cache/stability risk. Keep
+     `LARP_PROMOTE_BINDINGS=0` kill switch. **High potential / high effort; separate epic.**
+
+8. **Optional pass-skip performance mode (PengVIn trick)**
+   - PengVIn `pengvin-gpu/src/d3d12x/pro_shadows.rs` skips selected RT shadow
+     passes (lights/LOD/GI/denoise/hair/sun); `pengvin-game/src/hooks.rs`
+     bypasses DoF/heat-haze/vignette (DoF/heat-haze save GPU; vignette is tiny).
+   - Native RDNA code is not portable; port the *idea* as opt-in ZeeX pass
+     gating/replacements. Changes the picture — keep separate from the clean
+     benchmark default. **High potential / deliberate visual tradeoff.**
+
+## Tier 2 — submission, memory, build (test after Tier 1)
+
+- **PengVIn background pool stocking** — `apps/pengvin/src/stream_pager/backing.rs:77-150`:
+  a background thread pre-makes 64 KiB/block pools; measured 81 ms of every
+  100 ms hitch frame in synchronous driver pool creation. Port to ZeeX
+  `staging.rs` / `copyheaps.rs` / card-memory growth. Stability/hitches.
+- **PengVIn peak-busy staging retention** — `d3d12x/host_textures/staging.rs`
+  (300 s high-water); ZeeX trims after 5 s (`staging.rs:36`). Low risk.
+- **PengVIn budget-headroom slab growth** — `pager_vram.rs:40-45,279-286`
+  (commit `4789c53`): 64 MiB slabs sized from remaining budget.
+- **PengVIn history-scored precompile** — `precompile/smart.rs` /
+  `lookahead.rs`: phase/run/cost priority; helps load/compile hitches only.
+- **`LARP_SEND_AS_PREPARED`, `LARP_PLACE_MOVE`, `LARP_CULL_FIRST`** — VODKA
+  `sendprep.rs`, `placed`/`placeline`, `cullfirst.rs`; overlap/shadow
+  residency/culling-pipeline completeness. Medium/low; port individually.
+- **Fat LTO + PGO** — VODKA `lto = "fat"`, `codegen-units = 1` + PGO;
+  changelog reports +4.10 FPS median in CPU-bound runs and +4–7 FPS 1% low
+  from sendprep. Cheap build-only test; likely small on a GPU-bound run.
+- **Frame pacing / latency** — `LARP_FRAME_PACING`,
+  `LARP_FRAME_WAITABLE_TIMER`, `LARP_SWAPCHAIN_BUFFERS` (3 buffers).
+  Latency/steadiness, not median FPS; measure separately.
+- **Already-present ZeeX checks** — test `LARP_COMMITTED_RT_PLACED_TEST=1`
+  (NVIDIA committed RTs measured ~3× placed VRAM) and note
+  `LARP_PACK_COPIES=1` is memory-only.
+
+## Tier 3 — do not port for FPS
+
+- `LARP_RR_RAW` — VODKA changelog: **−1.6 FPS / +201 MB** at 1440p Quality.
+- Ping-pong exchange — VODKA turned it **off** by default (ghosted reflections
+  and `CS_IrradianceCache_Shade` slowdown); ZeeX already lacks it.
+- `road_normal_gradients` — visual road-headlight fix; VODKA says no FPS cost
+  beyond run-to-run variation. Port only with the missing road replacement
+  pack, not as a performance item.
+- Ultrawide/RR rules, full-detail reflections, anisotropy — visual/cost.
+- PengVIn `fast_shaders` native shader replacements — RDNA/RADV/SPIR-V code;
+  only the per-hash allowlist idea transfers (author DXIL/HLSL replacements
+  separately).
+- PengVIn FSR4/DLSSNR-AMD, Anti-Lag, eBPF scheduler — AMD/Linux only.
+- Launcher/controller/UI/translation changes from VODKA/PengVIn.
+
+## Suggested order
+
+1. Quick test: `LARP_COMMITTED_RT_PLACED_TEST=1`; baseline A/B on next clean run.
+2. Sprint 1: early-depth recovery, native f16, mesh-exact.
+3. Sprint 2: barrier coalescing, RT VRAM compaction/slabs, paired shadows.
+4. Sprint 3: promoted-bindings epic; optional visual-pass-skip mode; if needed
+   add PengVIn allocator/precompile policies and test Fat LTO/PGO.
+5. Every shipped item: unit/validation tests, matched-pose visual check,
+   clean 2-lap run with same car, zero refusals/drops.
