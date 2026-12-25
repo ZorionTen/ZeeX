@@ -34,6 +34,34 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+/// How long a peak count of busy arenas is kept (PengVIn peak-busy retention).
+const HELD_FOR_MS: u64 = 300_000;
+
+/// Peak count of busy arenas, held across idle gaps: `now` is the high-water
+/// mark of the current window, `before` the last window's peak, and `since`
+/// the start of the current window in host milliseconds.
+#[derive(Default)]
+struct Most {
+    now: usize,
+    before: usize,
+    since: u64,
+}
+
+impl Most {
+    fn note(&mut self, busy: usize, at_ms: u64) {
+        let elapsed = at_ms.saturating_sub(self.since);
+        if elapsed >= HELD_FOR_MS {
+            self.before = if elapsed >= 2 * HELD_FOR_MS { 0 } else { self.now };
+            self.now = 0;
+            self.since = at_ms;
+        }
+        self.now = self.now.max(busy);
+    }
+
+    fn held(&self) -> usize {
+        self.now.max(self.before)
+    }
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -82,6 +110,8 @@ pub(crate) struct Staging {
     arenas: Vec<Option<Arena>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
+    /// Peak count of busy arenas, to keep that many spare arenas warm.
+    most: Most,
     /// The name its arenas are given on the host.
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
@@ -97,7 +127,7 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, most: Most { now: 0, before: 0, since: 0 }, name, made }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -176,6 +206,24 @@ impl Staging {
         self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
     }
 
+    /// Arenas that hold pieces waiting or whose last submission has not
+    /// finished: the ones that needed memory to be made.
+    fn busy_arenas(&self, finished: u64) -> usize {
+        self.arenas
+            .iter()
+            .filter_map(|a| a.as_ref())
+            .filter(|a| a.usage.waiting > 0 || !a.usage.reusable(finished))
+            .count()
+    }
+
+    /// Notes the busy arenas now (host atomics only, no lock held).
+    fn note_busy(&mut self) {
+        let finished = crate::host::finished();
+        let at = crate::host::now_ms();
+        let busy = self.busy_arenas(finished);
+        self.most.note(busy, at);
+    }
+
     /// A piece of `piece` bytes (on 16) from the current arena, which has
     /// room for it.
     fn cut_current(&mut self, piece: u64) -> Piece {
@@ -186,7 +234,9 @@ impl Staging {
         a.usage.waiting += 1;
         a.usage.idle_since = None;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
+        let piece = Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) };
+        self.note_busy();
+        piece
     }
 
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
@@ -201,13 +251,24 @@ impl Staging {
     }
 
     /// Takes spare arenas no upload has used for a while. Keep the current
-    /// arena ready for the next cut. The caller drops the returned buffers
-    /// outside its lock.
+    /// arena ready for the next cut, and keep up to the peak count of busy
+    /// arenas seen in the last 300 s (decaying after 600 s without a busy
+    /// peak); this only delays idle trimming and does not override memory
+    /// pressure elsewhere. `now` is host milliseconds ([`crate::host::now_ms`]).
+    /// The caller drops the returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        self.most.note(self.busy_arenas(finished), now);
+        let mut live = self.arenas.iter().filter(|a| a.is_some()).count();
+        let keep_total = self.most.held().max(1);
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            if Some(i) == self.current {
+                continue;
+            }
+            let Some(a) = slot.as_mut() else { continue };
+            if a.usage.expired(finished, now) && live > keep_total {
                 released.push(slot.take().unwrap().buffer);
+                live -= 1;
             }
         }
         released
@@ -303,6 +364,38 @@ mod tests {
     }
 
     #[test]
+    fn most_holds_peak_busy_arenas_and_decays_after_three_and_six_hundred_seconds() {
+        let mut most = Most::default();
+        assert_eq!(most.held(), 0);
+
+        most.note(4, 0);
+        assert_eq!(most.held(), 4);
+        most.note(2, 1_000);
+        assert_eq!(most.held(), 4, "a busy peak holds the high-water mark");
+
+        most.note(0, HELD_FOR_MS);
+        assert_eq!(most.held(), 4, "the peak moves to the previous window at 300 s");
+        most.note(0, 2 * HELD_FOR_MS);
+        assert_eq!(most.held(), 0, "the peak decays after 600 s");
+    }
+
+    #[test]
+    fn most_first_note_with_zero_since_uses_the_given_busy_count() {
+        let mut most = Most::default();
+        most.note(5, 2 * HELD_FOR_MS + 123);
+        assert_eq!(most.held(), 5);
+        assert_eq!(most.since, 2 * HELD_FOR_MS + 123);
+        assert_eq!(most.before, 0);
+
+        // A busy spike in a later window replaces the decayed peak.
+        let at = 3 * HELD_FOR_MS + 50;
+        most.note(7, at);
+        assert_eq!(most.held(), 7);
+        assert_eq!(most.before, 0);
+        assert_eq!(most.held(), 7);
+    }
+
+    #[test]
     fn allocate_staging_gates_card_mapped_on_wine_budget_and_falls_back_to_upload() {
         let mut fallback_called = false;
         let got = allocate_staging(
@@ -371,11 +464,16 @@ mod tests {
         assert_eq!(first.arena, Some(0));
         assert_eq!(active.arena, Some(1));
 
-        assert!(staging.trim(7, IDLE_MS).is_empty());
+        // Host `now_ms` calls while cutting start `Most` at an arbitrary small
+        // value; start after two retention windows so the peak decays to the
+        // one busy arena kept after the spare goes idle.
+        let base = crate::host::now_ms() + 2 * HELD_FOR_MS + IDLE_MS;
+        assert!(staging.trim(7, base).is_empty());
         staging.taken(first.arena, 8);
-        assert!(staging.trim(7, IDLE_MS * 2).is_empty());
-        assert!(staging.trim(8, IDLE_MS * 3).is_empty());
-        let released = staging.trim(8, IDLE_MS * 4);
+        assert!(staging.trim(7, base + IDLE_MS).is_empty());
+        let after_decay = base + 2 * HELD_FOR_MS;
+        assert!(staging.trim(8, after_decay).is_empty());
+        let released = staging.trim(8, after_decay + IDLE_MS);
         assert_eq!(released.as_slice(), &[first.buffer]);
         assert!(staging.arenas[0].is_none());
         staging.taken(active.arena, 9);

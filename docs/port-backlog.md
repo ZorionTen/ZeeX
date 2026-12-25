@@ -85,8 +85,12 @@ Ghosting is a separate paused issue and is not part of this backlog.
   a background thread pre-makes 64 KiB/block pools; measured 81 ms of every
   100 ms hitch frame in synchronous driver pool creation. Port to ZeeX
   `staging.rs` / `copyheaps.rs` / card-memory growth. Stability/hitches.
-- **PengVIn peak-busy staging retention** — `d3d12x/host_textures/staging.rs`
-  (300 s high-water); ZeeX trims after 5 s (`staging.rs:36`). Low risk.
+- **PengVIn peak-busy staging retention — DONE 2026-12-25**
+  - `larp-gpu/src/staging.rs`: 300 s high-water busy-arena retention,
+    600 s decay, keeps current + peak spares, releases only expired non-current
+    arenas above peak. Windows unit tests 5 passed/1 ignored; build
+    `2026.12.25.02` (`ea066283d928a9e4…`) validated warm: 0 refusals, 0 drops.
+  - Note: can pin up to peak busiest arenas for 300–600 s after a burst.
 - **PengVIn budget-headroom slab growth** — `pager_vram.rs:40-45,279-286`
   (commit `4789c53`): 64 MiB slabs sized from remaining budget.
 - **PengVIn history-scored precompile** — `precompile/smart.rs` /
