@@ -59,12 +59,14 @@ dropped draws. Ghosting is still present and remains the open issue below.
   fix, AMD plain-branch rewrite, and AMD shared-value placement.
 - No claim is made that this full default is ghost-free. It has not been
   game-verified since the pause.
-- `zx\ZX.exe` is test build `2026.12.24.03` (complete VODKA default with
-  block-local legacy f16 conversions; hair clean and no pipeline refusals/drops
-  in 2026-12-24 validation, ghosting still present); `.bak` is known-good
-  `2026.12.14.01`.
-- Build `2026.12.24.03` is at `/tmp/opencode/ZX-2026.12.24.03.exe`
-  (sha256 starts `55944378e861d309`).
+- `zx\ZX.exe` is test build `2026.12.25.01` (complete VODKA default +
+  block-local legacy f16 conversions + early-depth recovery); `.bak` holds
+  `2026.12.24.03` (hair/pipeline fix, released). Pre-optimizer known-good
+  `2026.12.14.01` copy is at `/tmp/opencode/ZX-known-good-12.14.01.exe`
+  (`fd8611d2f1aa5c18…`).
+- Builds: `2026.12.25.01` at `/tmp/opencode/ZX-2026.12.25.01.exe`
+  (sha256 starts `03a75908108afd04`); `2026.12.24.03` at
+  `/tmp/opencode/ZX-2026.12.24.03.exe` (`55944378e861d309`).
 
 ## If resumed
 

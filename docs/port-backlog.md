@@ -18,24 +18,26 @@ Ghosting is a separate paused issue and is not part of this backlog.
 
 ## Tier 1 — GPU work / VRAM (do first)
 
-1. **Early-Z recovery — `LARP_EARLY_DEPTH_RECOVER`**
-   - VODKA `larp-shader/src/emit/shader.rs:1691`, enabled by default.
-   - Recovers `EARLY_DEPTH` for eligible pixel shaders; ZeeX only has the
-     conservative base flag (`lower.rs` ~6621).
-   - Small shader-side port, low risk, pure GPU saving. **High value / low effort.**
+1. **Early-Z recovery — `LARP_EARLY_DEPTH_RECOVER` — DONE 2026-12-25**
+   - Ported from VODKA `shader.rs` (`can_recover_early_depth` + post-optimizer usage check).
+   - Added Shader `quad_mask`, unit test, cache switch; build `2026.12.25.01`
+     (`/tmp/opencode/ZX-2026.12.25.01.exe`, sha256 `03a75908108afd04…`),
+     commit `7aa95993`. Linux tests 308 passed. Automated diagrun validated:
+     cold rebuild 84,969 pipelines, 0 refusals, 0 dropped draws, clean hair
+     screenshot; gameplay windows ~34.5–35.3 ms at ~8,100 draws (not a lap).
 
-2. **Native f16 narrowing — `LARP_F16_NATIVE`**
-   - VODKA `larp-shader/src/emit/f16native.rs` (+ existing `f16_bits` hook).
-   - Replaces 43-op f32→f16 emulation with bit-exact 19–24-op form; supports
-     `report`/`1`/`0`. VODKA default on; ZeeX lacks the file/switch.
-   - Directly relevant to hair/f16-heavy shaders. Verify the block-local
-     legacy-f16 REUSE fix and hair output after porting. **High value / medium.**
+2. **Native f16 narrowing — `LARP_F16_NATIVE` — DEFERRED (1–2 days)**
+   - VODKA `larp-shader/src/emit/f16native.rs` (+ hooks).
+   - ZeeX already has a 17-op RNE path (`f16_bits_rne`); VODKA Live would
+     replace it with 19–24-op `f16_short`. Layer short form only for RTZ
+     (43 → ~22 ops), keep ZeeX RNE, default Off/report initially; do not adopt
+     VODKA Live default without re-recording goldens. **Low FPS impact / medium risk.**
 
-3. **Mesh-exact counts — `LARP_MESH_EXACT` / `meshcounts.rs`**
-   - VODKA `larp-shader/src/emit/meshexact.rs`, `meshcounts.rs`.
-   - Reports actual mesh output counts instead of declared maxima, reducing
-     over-drawn mesh amplification. VODKA default on; absent in ZeeX.
-   - Modes `report`/`verify` give before/after checks. **Medium-high / medium.**
+3. **Mesh-exact counts — `LARP_MESH_EXACT` — ALREADY PRESENT (no FPS delta)**
+   - ZeeX's `MeshAllocPlan`/`find_mesh_alloc`/`emit_mesh_alloc` already
+     extracts actual `(verts, prims)` from `GS_ALLOC_REQ`, hoists, clamps and
+     guards exports (VODKA's `Live` mode plus extras). Only report/verify
+     counters and the kill switch are missing. Downgraded to diagnostic only.
 
 4. **Barrier coalescing — `LARP_TRANSITION_RUNS`, `LARP_COALESCE_LIST_BARRIERS`, `LARP_BARRIER_MERGE`**
    - VODKA `larp-gpu/src/barriers.rs`; combines adjacent texture transitions
