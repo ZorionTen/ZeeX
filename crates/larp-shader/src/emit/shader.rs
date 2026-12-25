@@ -347,6 +347,8 @@ pub(crate) struct Shader {
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     pub flags: u64,
+    /// The program is translated with a quad mask (`super::with_quad_mask`).
+    pub quad_mask: bool,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
     /// Every UAV globally coherent (`Lower`: a compute program that hands data between its
@@ -445,6 +447,7 @@ impl Shader {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
+            quad_mask: false,
             ordered_views: false,
             coherent_views: false,
             threads: None,
@@ -934,6 +937,15 @@ impl Shader {
         self.finish_with_exits(None).0
     }
 
+    fn can_recover_early_depth(&self, used: &super::bitcode::opt::Usage) -> bool {
+        self.pixel
+            && !self.quad_mask
+            && !used.discard
+            && !used.uav_writes
+            && !used.rovs
+            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+    }
+
     fn finish_with_exits(mut self, exits: Option<(bool, bool)>) -> (Vec<u8>, usize) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
@@ -981,6 +993,9 @@ impl Shader {
             }
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
+            }
+            if self.can_recover_early_depth(&used) && early_depth_recover() {
+                self.flags |= flags::EARLY_DEPTH;
             }
         }
         #[cfg(test)]
@@ -1444,6 +1459,11 @@ impl Shader {
     }
 }
 
+fn early_depth_recover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::env_switch_on("LARP_EARLY_DEPTH_RECOVER"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1713,6 +1733,94 @@ mod tests {
             assert_eq!(on_moved, 1, "single={single}");
             assert_ne!(off, on, "discard did not change DXIL, single={single}");
             eprintln!("single={single}: off={} bytes, on={} bytes", off.len(), on.len());
+        }
+    }
+
+    #[test]
+    fn early_depth_recover_rejects_discard_uav_rov_depth_export_and_quad_mask() {
+        let check = |pixel: bool, quad_mask: bool, configure: fn(&mut Shader, usize), extra_kind: Option<u8>| -> bool {
+            let mut s = Shader::new(pixel);
+            s.quad_mask = quad_mask;
+            let b = s.entry;
+            if pixel {
+                s.outputs.push(SigElement {
+                    name: "SV_Target".into(),
+                    index: 0,
+                    kind: 0,
+                    cols: 4,
+                    row: Some(0),
+                    col: 0,
+                    interp: 0,
+                    comp: 3,
+                    usage: 0b1111,
+                    half: false,
+                });
+                if let Some(kind) = extra_kind {
+                    s.outputs.push(SigElement {
+                        name: "SV_Depth".into(),
+                        index: 0,
+                        kind,
+                        cols: 1,
+                        row: Some(1),
+                        col: 0,
+                        interp: 0,
+                        comp: 3,
+                        usage: 0b0001,
+                        half: false,
+                    });
+                }
+            } else {
+                s.threads = Some([64, 1, 1]);
+            }
+            configure(&mut s, b);
+            s.m.terminate(b, Term::Ret);
+            let used = s.m.usage();
+            let recovered = s.can_recover_early_depth(&used);
+            let dxbc = s.finish();
+            assert_eq!(&dxbc[..4], b"DXBC");
+            recovered
+        };
+
+        // Clean pixel shader recovers EARLY_DEPTH.
+        assert!(check(true, false, |_, _| {}, None));
+        // Non-pixel stage never recovers EARLY_DEPTH.
+        assert!(!check(false, false, |_, _| {}, None));
+        // Quad-masked pixel shader rejects EARLY_DEPTH.
+        assert!(!check(true, true, |_, _| {}, None));
+        // Discard rejects EARLY_DEPTH.
+        assert!(!check(
+            true,
+            false,
+            |s, b| {
+                let cond = s.m.bool(true);
+                let voidt = s.t.void;
+                s.op(b, "discard", Attr::NoUnwind, voidt, 82, &[cond]);
+            },
+            None,
+        ));
+        // UAV store rejects EARLY_DEPTH.
+        assert!(!check(
+            true,
+            false,
+            |s, b| {
+                let h = s.root_uav_handle(0);
+                let zero = s.m.i32(0);
+                let undef = s.m.undef(s.t.i32);
+                let mask = s.m.i8(1);
+                let four = s.m.i32(4);
+                let voidt = s.t.void;
+                s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h, zero, undef, zero, zero, zero, zero, mask, four]);
+            },
+            None,
+        ));
+        // ROVs reject EARLY_DEPTH.
+        let rov_s = Shader::new(true);
+        let mut rov_used = rov_s.m.usage();
+        rov_used.rovs = true;
+        assert!(!rov_s.can_recover_early_depth(&rov_used));
+        // Depth / depth-GE / depth-LE / coverage / stencil-ref exports reject EARLY_DEPTH.
+        for kind in [14u8, 17, 18, 19, 20] {
+            assert!(!check(true, false, |_, _| {}, Some(kind)), "kind {kind} must reject EARLY_DEPTH");
         }
     }
 }
