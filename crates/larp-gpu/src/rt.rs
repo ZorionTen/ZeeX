@@ -566,8 +566,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         "ray tracing structure",
     )?;
-    let scratch =
-        buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
+    let scratch = TransientUav::take(TransientKind::Scratch, info.ScratchDataSizeInBytes)?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
@@ -578,11 +577,11 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
             Inputs: inputs,
             SourceAccelerationStructureData: 0,
-            ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+            ScratchAccelerationStructureData: scratch.resource().GetGPUVirtualAddress(),
         };
         l4.BuildRaytracingAccelerationStructure(&desc, None);
     }
-    list.keep(&scratch);
+    list.hold(Box::new(scratch));
     list.close();
     host.execute(&[&list]);
     Some(structure)
@@ -593,21 +592,49 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
 /// caller is.
 #[track_caller]
 fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+    buffer_in(size, state, what, crate::heaps::Kind::Card)
+}
+
+/// [`buffer`] in a chosen heap kind; a fixed kind falls back to a committed buffer where no
+/// heap of that kind can be made.
+#[track_caller]
+fn buffer_in(
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    what: &'static str,
+    kind: crate::heaps::Kind,
+) -> Option<ID3D12Resource> {
     let host = host()?;
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
     // instance arrays are written before the build reads them.
-    if let Some(made) = crate::heaps::buffer(
-        &host.device,
-        crate::heaps::Kind::Card,
-        crate::hostmem::Pool::RayTracing,
-        size.max(256).next_multiple_of(256),
-        state,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    ) {
+    let padded = size.max(256).next_multiple_of(256);
+    let place = |heap_kind| {
+        crate::heaps::buffer(
+            &host.device,
+            heap_kind,
+            crate::hostmem::Pool::RayTracing,
+            padded,
+            state,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )
+    };
+    let mut made = place(kind);
+    if made.is_none() && kind != crate::heaps::Kind::Card {
+        // A fixed heap that could not be made falls back to the general one,
+        // then to a committed buffer.
+        made = place(crate::heaps::Kind::Card);
+    }
+    if let Some(made) = made {
         crate::host::note_buffer(what, &made, size);
         return Some(made);
     }
+    committed(size, state, what)
+}
+
+#[track_caller]
+fn committed(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+    let host = host()?;
     crate::made::at(what, size);
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
@@ -636,6 +663,218 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
             C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
             tracing::warn!(error = %e, size, "host ray tracing: no buffer");
             None
+        }
+    }
+}
+
+// ---- RT build temporaries ----
+
+/// On unless the value trims to an explicit off word (`0`, `off`, `false`, `no`).
+/// Unset or blank is on.
+fn rt_default_on(value: Option<&str>) -> bool {
+    value.is_none_or(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+#[derive(Clone, Copy)]
+enum TransientKind {
+    Scratch,
+    Decoded,
+    Instances,
+}
+
+fn transient_pool_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| rt_default_on(std::env::var("LARP_RT_TRANSIENT_POOL").ok().as_deref()))
+}
+
+fn transient_limit(tight: bool, pressure: u32, figures: Option<crate::cardmem::Figures>) -> u64 {
+    let near_target = crate::cardmem::pressure_figures(figures)
+        .is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target());
+    if pressure != 0 || near_target {
+        0
+    } else if tight {
+        16 << 20
+    } else {
+        64 << 20
+    }
+}
+
+struct TransientSpares<T> {
+    buffers: Vec<(u64, T)>,
+    bytes: u64,
+}
+
+impl<T> TransientSpares<T> {
+    const fn new() -> Self {
+        Self { buffers: Vec::new(), bytes: 0 }
+    }
+
+    fn take(&mut self, need: u64) -> Option<(u64, T)> {
+        let largest = need.saturating_mul(4).max(256 << 10);
+        let index = self
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, (cap, _))| (need..=largest).contains(cap))
+            .min_by_key(|(_, (cap, _))| *cap)
+            .map(|(i, _)| i)?;
+        let spare = self.buffers.swap_remove(index);
+        self.bytes -= spare.0;
+        Some(spare)
+    }
+
+    fn put(&mut self, cap: u64, buffer: T, limit: u64) -> Option<T> {
+        if self.buffers.len() >= 32 || cap > limit.saturating_sub(self.bytes) {
+            return Some(buffer);
+        }
+        self.bytes += cap;
+        self.buffers.push((cap, buffer));
+        None
+    }
+}
+
+/// Bytes of live transient build buffers: pooled spares and buffers held by lists or releases.
+static TRANSIENT: AtomicU64 = AtomicU64::new(0);
+
+/// Count one allocation or one recording, including cancellation and replay.
+struct CountedBytes(&'static AtomicU64, u64);
+
+impl CountedBytes {
+    fn new(counter: &'static AtomicU64, bytes: u64) -> Self {
+        counter.fetch_add(bytes, Ordering::Relaxed);
+        Self(counter, bytes)
+    }
+}
+
+impl Drop for CountedBytes {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
+
+// Count backing once, including idle spares and cancelled recordings.
+struct TransientBuffer {
+    resource: ID3D12Resource,
+    _bytes: CountedBytes,
+}
+
+type TransientPools<T> = [TransientSpares<T>; 3];
+static TRANSIENT_POOLS: Mutex<TransientPools<TransientBuffer>> =
+    Mutex::new([const { TransientSpares::new() }; 3]);
+
+fn drain_transients<T>(
+    pools: &Mutex<TransientPools<T>>,
+    limit: u64,
+    mut release: impl FnMut(Vec<(u64, T)>, u64),
+) {
+    if limit != 0 {
+        return;
+    }
+    let drained = {
+        let mut pools = pools.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *pools, [const { TransientSpares::new() }; 3])
+    };
+    // Each kind has its own capacity limit. Offer them separately so
+    // a combined drain above the queue limit needn't all fall back.
+    for pool in drained {
+        if !pool.buffers.is_empty() {
+            release(pool.buffers, pool.bytes);
+        }
+    }
+}
+
+/// Sample before taking the pool lock. Drain all kinds together and release
+/// the resources outside the lock, including when RT recording goes quiet.
+pub(crate) fn trim_transients() -> u64 {
+    if !transient_pool_enabled() {
+        return 0;
+    }
+    let limit = transient_limit(
+        tight_vram(),
+        crate::cardmem::pressure_level(),
+        crate::cardmem::figures(),
+    );
+    drain_transients(&TRANSIENT_POOLS, limit, crate::host::release_later);
+    limit
+}
+
+/// Once a second from the host sweep: trim the transient pools when RT is live.
+pub(crate) fn sweep_transients() {
+    if made().is_some() {
+        trim_transients();
+    }
+}
+
+struct TransientUav {
+    kind: TransientKind,
+    /// Zero for one-shot buffers, including allocations made under pressure.
+    cap: u64,
+    buffer: Option<TransientBuffer>,
+}
+
+impl TransientUav {
+    fn take(kind: TransientKind, size: u64) -> Option<Self> {
+        let need = size.max(256).checked_next_multiple_of(256)?;
+        let limit = trim_transients();
+        let poolable = need <= limit.min(32 << 20);
+        if poolable {
+            let mut pools = TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cap, buffer)) = pools[kind as usize].take(need) {
+                return Some(Self { kind, cap, buffer: Some(buffer) });
+            }
+        }
+        // Round only to the placement granularity already paid by heaps::buffer.
+        let cap = if poolable { need.next_multiple_of(64 << 10) } else { need };
+        let what = match kind {
+            TransientKind::Scratch => "ray tracing scratch",
+            TransientKind::Decoded => "ray tracing decoded inputs",
+            TransientKind::Instances => "ray tracing instances",
+        };
+        // Inputs decay to COMMON after execution and promote on the next
+        // UAV write. Scratch never gets the inputs' UAV-to-SRV transition.
+        let state = if poolable && !matches!(kind, TransientKind::Scratch) {
+            D3D12_RESOURCE_STATE_COMMON
+        } else {
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        };
+        let resource = buffer(cap, state, what)?;
+        let buffer = TransientBuffer { resource, _bytes: CountedBytes::new(&TRANSIENT, cap) };
+        Some(Self { kind, cap: if poolable { cap } else { 0 }, buffer: Some(buffer) })
+    }
+
+    fn resource(&self) -> &ID3D12Resource {
+        &self.buffer.as_ref().expect("live RT transient").resource
+    }
+
+    /// Return only at list reset, after every submission (including replays),
+    /// or when a recording that never reached the GPU is abandoned.
+    fn hold(self, list: &HostList) -> ID3D12Resource {
+        let resource = self.resource().clone();
+        list.hold(Box::new(self));
+        resource
+    }
+}
+
+impl Drop for TransientUav {
+    fn drop(&mut self) {
+        let Some(buffer) = self.buffer.take() else { return };
+        let limit = if self.cap == 0 { 0 } else { trim_transients() };
+        let excess = if limit == 0 {
+            Some(buffer)
+        } else {
+            TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner())[self.kind as usize]
+                .put(self.cap, buffer, limit)
+        };
+        if let Some(buffer) = excess {
+            // One-shot buffers have no pool cap. Charge their actual
+            // allocation granularity and retain the counter until release.
+            let bytes = buffer._bytes.1.next_multiple_of(64 << 10);
+            crate::host::release_later(vec![buffer], bytes);
         }
     }
 }
@@ -1342,16 +1581,28 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
 
 // ---- the prebuilt structures' buffers ----
 
-/// The size of a [`Slab`]. Structures are ranges of it on 256 bytes, so a structure costs its
-/// own bytes and not the 64 KiB a buffer of its own is placed on; one slab is one piece of a heap of
-/// `crate::heaps` (made and released without the kernel's allocation). Not measured: the sizes
-/// of the prebuilt structures alive (the report gives their bytes against the slabs').
-const SLAB: u64 = 4 << 20;
+/// Use physical VRAM for a stable slab geometry. A missing adapter size keeps the ordinary
+/// 4 MiB policy, as in the heap allocator.
+fn tight_vram() -> bool {
+    static TIGHT: OnceLock<bool> = OnceLock::new();
+    *TIGHT.get_or_init(|| host().is_some_and(|h| tight_vram_for(h.adapter_memory())))
+}
 
-/// A structure over this many bytes has a slab of its own, of its size: one over half a slab
-/// would leave the rest of it to smaller ones only (as `crate::pieces` gives a piece over half
-/// a large buffer a buffer of its own).
-const SLAB_OWN: u64 = SLAB / 2;
+fn tight_vram_for(dedicated: u64) -> bool {
+    dedicated != 0 && dedicated < 10 << 30
+}
+
+fn slab_size(tight: bool) -> u64 {
+    if tight { 2 << 20 } else { crate::heaps::FIXED_TILE_HEAP }
+}
+
+/// A range larger than half a slab would leave room only for smaller siblings. Give it its
+/// own buffer, including oversized slabs.
+fn slab_layout(size: u64, regular: u64) -> (u64, u64, bool) {
+    let len = size.max(1).next_multiple_of(256);
+    let own = len > regular / 2;
+    (len, if own { len } else { regular }, own)
+}
 
 /// A buffer of the layer's in the structures' state that prebuilt structures lie in, several to
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
@@ -1362,6 +1613,9 @@ struct Slab {
     free: Runs,
     /// Bytes leased.
     used: u64,
+    /// A slab of one structure each.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    own: bool,
 }
 
 /// The slabs by the order they were made in, which is the order a range is looked for in: the
@@ -1409,11 +1663,11 @@ unsafe impl Send for Lease {}
 
 impl Lease {
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
-    /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
+    /// over half a slab, a slab of its own. `None` when no buffer could be made (counted).
     fn take(size: u64) -> Option<Lease> {
-        let len = size.max(1).next_multiple_of(256);
+        let (len, whole, own) = slab_layout(size, slab_size(tight_vram()));
         let mut s = slabs();
-        let found = if len > SLAB_OWN {
+        let found = if own {
             None
         } else {
             s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
@@ -1421,8 +1675,11 @@ impl Lease {
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
-                let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
+                let (resource, _) = structure_buffer(
+                    whole,
+                    "ray tracing prebuilt structures",
+                    Backing::Slab { own },
+                )?;
                 crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
                 // SAFETY: a live buffer.
                 let gpu = unsafe { resource.GetGPUVirtualAddress() };
@@ -1430,7 +1687,7 @@ impl Lease {
                 let at = free.take(len)?;
                 let id = s.next;
                 s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0 });
+                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0, own });
                 C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
                 (id, at)
             }
@@ -1470,7 +1727,7 @@ impl Drop for Lease {
 #[cfg(feature = "diagnostics")]
 fn slab_counts() -> (u64, u64, usize, u64, usize) {
     let s = slabs();
-    let own = s.by_id.values().filter(|b| b.len != SLAB).count();
+    let own = s.by_id.values().filter(|b| b.own).count();
     (s.leases, s.leased, s.by_id.len(), s.by_id.values().map(|b| b.len).sum(), own)
 }
 
@@ -1528,6 +1785,11 @@ fn blocks() -> std::sync::MutexGuard<'static, Blocks> {
 /// making is given up (a block or slab then has no buffer).
 const ASIDE_MOST: usize = 16;
 
+enum Backing {
+    Block,
+    Slab { own: bool },
+}
+
 /// A device-local buffer of `size` bytes in the structures' state (`what` it is for, as
 /// [`buffer`] logs it) whose card range does not meet the address range of streamed memory
 /// (`crate::pager::meets_window`): one that does is kept aside until another is made, then
@@ -1535,25 +1797,41 @@ const ASIDE_MOST: usize = 16;
 /// range again. A structure in such a buffer is named by its card address, a prebuilt one by
 /// its address in streamed memory: so no name is both, and the title's window test on a top
 /// level's view address (`xmem_bvh_tlas_srv_init_q`, which rebases an address inside window
-/// A) is never true. With `reserved`, a reserved buffer ([`Sparse`], chunks of
+/// A) is never true. With `Backing::Block`, a reserved buffer ([`Sparse`], chunks of
 /// [`BLOCK_CHUNK`]; its card range is its whole size, and one set aside costs no memory) where
 /// one can be made, else a whole one. `None` when no buffer could be made, or every one tried
 /// met the range.
-fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
+fn structure_buffer(size: u64, what: &'static str, backing: Backing) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
     const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     let mut aside = Vec::new();
     loop {
-        let sparse = if reserved { Sparse::new(size, BLOCK_CHUNK, STATE, Class::Structures) } else { None };
+        let sparse = match backing {
+            Backing::Block => Sparse::new(size, BLOCK_CHUNK, STATE, Class::Structures),
+            Backing::Slab { .. } => None,
+        };
         let made = match sparse {
             Some(s) => {
                 crate::host::note_buffer(what, s.resource(), size);
                 (s.resource().clone(), Some(s))
             }
             None => {
-                if reserved {
-                    crate::sparse::whole(Class::Structures);
-                }
-                (buffer(size, STATE, what)?, None)
+                let kind = match backing {
+                    Backing::Block => {
+                        crate::sparse::whole(Class::Structures);
+                        Some(crate::heaps::Kind::Card)
+                    }
+                    // Select by backing heap, not by the size of a shared
+                    // slice. Two 2 MiB slabs fit the same fixed 4 MiB heap.
+                    Backing::Slab { own } => {
+                        let heap = if own { size } else { crate::heaps::FIXED_TILE_HEAP };
+                        crate::heaps::rt_slab_kind(heap, own)
+                    }
+                };
+                let resource = match kind {
+                    Some(kind) => buffer_in(size, STATE, what, kind)?,
+                    None => committed(size, STATE, what)?,
+                };
+                (resource, None)
             }
         };
         // SAFETY: a live buffer.
@@ -1584,7 +1862,7 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     if ready().is_none() {
         return title(size);
     }
-    let Some((resource, sparse)) = structure_buffer(size, "ray tracing structure memory", true) else {
+    let Some((resource, sparse)) = structure_buffer(size, "ray tracing structure memory", Backing::Block) else {
         C[C_BLOCKS_TITLE].fetch_add(1, Ordering::Relaxed);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -3183,7 +3461,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             indices + j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)).sum::<u64>()
         })
         .sum();
-    let out = (decoded > 0).then(|| buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")).flatten();
+    let out = if decoded > 0 {
+        TransientUav::take(TransientKind::Decoded, decoded).map(|out| out.hold(l))
+    } else {
+        None
+    };
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0 && out.is_none() {
@@ -3274,8 +3556,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
-        else {
+        let Some(out) = TransientUav::take(TransientKind::Instances, u64::from(job.count) * 64) else {
             continue;
         };
         let live = live();
@@ -3301,7 +3582,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
             l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
-            l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
+            l.list.SetComputeRootUnorderedAccessView(4, out.resource().GetGPUVirtualAddress());
             l.list.SetComputeRootUnorderedAccessView(
                 5,
                 ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
@@ -3315,6 +3596,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
+        let out = out.hold(l);
         tables.push((k, (out.clone(), holds, ranges)));
         written.push(out);
     }
@@ -3633,7 +3915,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        let Some(scratch) = TransientUav::take(TransientKind::Scratch, scratch_len) else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _) in &descs {
@@ -3641,7 +3923,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             return passes;
         };
-        Some(scratch)
+        Some(scratch.hold(l))
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
@@ -5438,6 +5720,10 @@ pub(crate) fn report(frames: f64) {
             per(C_NAMED_ENDED),
         );
     }
+    tracing::debug!(
+        "  host ray tracing, transient build buffers: {:.1} MB held (pooled spares and buffers in lists or releases)",
+        TRANSIENT.load(Ordering::Relaxed) as f64 / (1 << 20) as f64,
+    );
     {
         let t: [u64; 3] = std::array::from_fn(|i| TRANSFORM_CHECK[i].swap(0, Ordering::Relaxed));
         let check = format!(
@@ -6390,5 +6676,120 @@ mod barrier_after_copies_tests {
     #[test]
     fn other_vendors_under_wine_put_none() {
         assert!(!barrier_after_copies(true, true, false));
+    }
+}
+
+#[cfg(test)]
+mod rt_vram_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn rt_default_on_reads_on_off_words_and_unset() {
+        assert!(rt_default_on(None));
+        for value in ["", "  ", "1", "on", "true", "yes", "anything"] {
+            assert!(rt_default_on(Some(value)), "{value:?}");
+        }
+        for value in ["0", " off ", "FALSE", "No", "\tfalse\n"] {
+            assert!(!rt_default_on(Some(value)), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn slab_size_and_dedicated_cutoff_follow_physical_vram() {
+        let gib = 1u64 << 30;
+        for (dedicated, mib) in [(0, 4), (8 * gib, 2), (10 * gib - 1, 2), (10 * gib, 4), (12 * gib, 4)] {
+            let regular = slab_size(tight_vram_for(dedicated));
+            assert_eq!(regular, mib << 20);
+            let half = regular / 2;
+            assert_eq!(slab_layout(1, regular), (256, regular, false));
+            assert_eq!(slab_layout(half, regular), (half, regular, false));
+            assert_eq!(slab_layout(half + 1, regular), (half + 256, half + 256, true));
+            assert_eq!(slab_layout(regular + 1, regular), (regular + 256, regular + 256, true));
+        }
+    }
+
+    #[test]
+    fn transient_spares_charge_capacity_per_kind_and_reuse_the_smallest_fit() {
+        let mib = 1u64 << 20;
+        for (tight, expected) in [(true, 16 * mib), (false, 64 * mib)] {
+            let limit = transient_limit(tight, 0, None);
+            assert_eq!(limit, expected);
+            let mut spares = TransientSpares::new();
+            assert_eq!(spares.put(limit / 2, 1, limit), None);
+            assert_eq!(spares.put(limit / 4, 2, limit), None);
+            assert_eq!(spares.put(limit / 4, 3, limit), None);
+            assert_eq!(spares.put(256, 4, limit), Some(4));
+            assert_eq!(spares.take(256), None, "avoid oversized reuse");
+            assert_eq!(spares.take(limit / 4), Some((limit / 4, 2)));
+            assert_eq!(spares.bytes, 3 * limit / 4);
+            assert_eq!(spares.take(limit / 4 + 1), Some((limit / 2, 1)));
+            assert_eq!(spares.bytes, limit / 4);
+        }
+        let mut tiny = TransientSpares::new();
+        for i in 0..32 {
+            assert_eq!(tiny.put(64 << 10, i, 16 * mib), None);
+        }
+        assert_eq!(tiny.put(64 << 10, 32, 16 * mib), Some(32));
+    }
+
+    #[test]
+    fn pressure_or_reaching_the_reserve_drains_all_transient_kinds_and_blocks_returns() {
+        let mut f = crate::cardmem::Figures { budget: 0, system: 0, used: 1 };
+        assert_eq!(transient_limit(true, 0, Some(f)), 16 << 20);
+        f.budget = 8 << 30;
+        f.used = f.target() - f.reserve() - 1;
+        let limit = transient_limit(true, 0, Some(f));
+        assert_eq!(limit, 16 << 20);
+        let pools = Mutex::new([const { TransientSpares::new() }; 3]);
+        for pool in pools.lock().unwrap().iter_mut() {
+            assert_eq!(pool.put(limit, (), limit), None);
+        }
+        drain_transients(&pools, limit, |_, _| panic!("released below pressure threshold"));
+        assert!(pools.lock().unwrap().iter().all(|p| p.bytes == limit));
+        assert_eq!(transient_limit(false, 1, None), 0);
+        f.used += 1;
+        let near = transient_limit(true, 0, Some(f));
+        assert_eq!(near, 0);
+        let mut batches = 0;
+        drain_transients(&pools, near, |buffers, bytes| {
+            assert!(pools.try_lock().unwrap().iter().all(|p| p.buffers.is_empty()));
+            assert_eq!(buffers, [(limit, ())]);
+            assert_eq!(bytes, limit);
+            batches += 1;
+        });
+        assert_eq!(batches, 3);
+        for pool in pools.lock().unwrap().iter_mut() {
+            assert!(pool.buffers.is_empty());
+            assert_eq!(pool.bytes, 0);
+            assert_eq!(pool.put(64 << 10, (), near), Some(()));
+        }
+        f.used = f.budget;
+        assert_eq!(transient_limit(false, 0, Some(f)), 0);
+    }
+
+    #[test]
+    fn transient_trim_and_drop_account_bytes_without_a_device() {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let limit = transient_limit(false, 0, None);
+        let pools = Mutex::new([const { TransientSpares::new() }; 3]);
+        for (i, bytes) in [1u64 << 20, 2 << 20, 3 << 20].into_iter().enumerate() {
+            assert!(pools.lock().unwrap()[i]
+                .put(bytes, CountedBytes::new(&COUNT, bytes), limit)
+                .is_none());
+        }
+        assert_eq!(COUNT.load(Ordering::Relaxed), 6 << 20);
+        let mut released = Vec::new();
+        drain_transients(&pools, 0, |buffers, bytes| {
+            assert!(pools.try_lock().is_ok());
+            assert!(bytes != 0);
+            released.extend(buffers);
+        });
+        assert!(pools.lock().unwrap().iter().all(|p| p.buffers.is_empty() && p.bytes == 0));
+        assert_eq!(released.len(), 3);
+        // The counter holds the bytes until the drained batch is actually dropped.
+        assert_eq!(COUNT.load(Ordering::Relaxed), 6 << 20);
+        drop(released);
+        assert_eq!(COUNT.load(Ordering::Relaxed), 0);
     }
 }

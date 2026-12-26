@@ -51,8 +51,18 @@ Ghosting is a separate paused issue and is not part of this backlog.
    - VODKA `rt.rs` / `rt/`; changelog 0.7.7: peak RT **391 vs 729 MB**,
      card median −917 MB, 0 VRAM-pressure events vs 11; 0.9.0 adds dedicated
      4 MiB RT slabs and stale-table release.
-   - ZeeX has host-side clone/compact but none of these switches. Useful if
-     RT is active; cuts VRAM eviction stalls. **Medium-high / medium.**
+   - **Stage 1 implemented (not yet game-lap-verified):**
+     `LARP_RT_SLAB_HEAPS` (4 MiB fixed card heap for RT slabs/tile chunks,
+     with committed own slabs and disabled fallback to `Kind::Card`),
+     `LARP_RT_TRANSIENT_POOL` (per-kind decoded/instances/scratch reuse
+     with pressure draining), the dedicated bounded `larp-release` queue
+     with `ReleaseScope` fallback, and slab-size policy for cards under
+     10 GiB dedicated VRAM. Unit tests cover switch parsing, heap kind
+     selection, spare reuse/caps, pressure drain, and release queue bounds.
+   - **Later:** `LARP_RT_COMPACT_PREBUILT`, `LARP_RT_COMPACT_MOST`,
+     stale-table release and compaction switches. ZeeX has host-side
+     clone/compact but none of the compaction switches. Useful if RT is
+     active; cuts VRAM eviction stalls. **Medium-high / medium.**
 
 6. **Paired shadow lanes — `LARP_PAIRED_SHADOWS`**
    - VODKA `larp-shader/src/emit/widen_tests.rs:169`,

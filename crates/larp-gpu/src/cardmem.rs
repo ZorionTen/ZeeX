@@ -239,6 +239,11 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
+/// A zero budget gives no pressure signal. Keep the raw sample for accounting.
+pub(crate) fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
+    card.filter(|f| f.budget != 0)
+}
+
 /// Last available sample for logging. Calling look here could refresh the
 /// budget and reset the allocation counters just to produce a report.
 pub(crate) fn last_figures() -> Option<Figures> {
@@ -1145,4 +1150,13 @@ mod tests {
         }
         assert!(p.bounces <= MOST_BOUNCES);
     }
+    #[test]
+    fn a_zero_budget_card_has_no_pressure_figures() {
+        let f = Figures { budget: 0, system: 0, used: 1 };
+        assert!(pressure_figures(Some(f)).is_none());
+        assert!(pressure_figures(None).is_none());
+        let f = Figures { budget: 8 << 30, system: 8 << 30, used: 1 };
+        assert!(pressure_figures(Some(f)).is_some());
+    }
+
 }

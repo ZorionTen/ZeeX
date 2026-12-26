@@ -1487,6 +1487,7 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::rt::sweep_transients();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -2305,6 +2306,192 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: Vec<T>) {
     drop(result);
 }
 
+/// Set once the run ends on a host GPU failure: a removed or hung device.
+/// The process is about to end, and a release into that device gains nothing
+/// and may not come back, so from then on what was to be released is left
+/// alone.
+static HOST_FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The normal backlog limit. One larger batch (e.g. a 128 MiB card heap) may
+/// run alone, charged in full until destruction finishes. Past it a release is
+/// made by its caller, as before the thread existed: a release thread that
+/// falls behind (the driver's destroy can take tens of milliseconds) must not
+/// become a place where memory piles up unseen.
+const RELEASE_PENDING_MOST: u64 = 64 << 20;
+/// The most batches that wait for it, whatever their bytes.
+const RELEASE_PENDING_BATCHES: usize = 256;
+
+/// The bytes waiting for the release thread now, and the batches its callers
+/// released themselves since the start because it was behind.
+static RELEASE_PENDING_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RELEASED_INLINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+type ReleaseBatch = (Box<dyn std::any::Any + Send>, u64);
+
+/// The release thread and what waits for it ([`release_later`]).
+pub(crate) struct ReleaseQueue {
+    batches: std::sync::mpsc::SyncSender<ReleaseBatch>,
+    pending: &'static std::sync::atomic::AtomicU64,
+    most: u64,
+    stopped: &'static std::sync::atomic::AtomicBool,
+}
+
+impl ReleaseQueue {
+    /// Starts the thread. Up to `most` bytes or one larger batch wait for it,
+    /// counted in `pending`. Once `stopped` it releases nothing more.
+    fn start(
+        most: u64,
+        batches: usize,
+        pending: &'static std::sync::atomic::AtomicU64,
+        stopped: &'static std::sync::atomic::AtomicBool,
+    ) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ReleaseBatch>(batches);
+        std::thread::Builder::new()
+            .name("larp-release".into())
+            .spawn(move || {
+                while let Ok((gone, bytes)) = rx.recv() {
+                    if stopped.load(Ordering::Acquire) {
+                        std::mem::forget(gone);
+                    } else {
+                        drop(gone);
+                    }
+                    pending.fetch_sub(bytes, Ordering::Release);
+                }
+            })
+            .inspect_err(|e| tracing::warn!(error = %e, "could not start the release thread"))
+            .ok()?;
+        Some(Self { batches: tx, pending, most, stopped })
+    }
+
+    /// Takes `gone`, `bytes` of host memory, for the release thread. Hands it
+    /// back where the backlog has no room for it, in bytes or in batches: the
+    /// caller releases it. Never waits.
+    pub(crate) fn offer<T: Send + 'static>(&self, gone: T, bytes: u64) -> Option<T> {
+        if self.stopped.load(Ordering::Acquire) {
+            std::mem::forget(gone);
+            return None;
+        }
+        let most = self.most;
+        let room = |pending: u64| pending.checked_add(bytes).filter(|&sum| pending == 0 || sum <= most);
+        if self.pending.fetch_update(Ordering::AcqRel, Ordering::Acquire, room).is_err() {
+            return Some(gone);
+        }
+        use std::sync::mpsc::TrySendError::{Disconnected, Full};
+        match self.batches.try_send((Box::new(gone), bytes)) {
+            Ok(()) => None,
+            Err(Full((gone, _)) | Disconnected((gone, _))) => {
+                self.pending.fetch_sub(bytes, Ordering::Release);
+                gone.downcast::<T>().ok().map(|gone| *gone)
+            }
+        }
+    }
+}
+
+// A sweep runs under the submission lock, and clearing a list can drop RT
+// temporaries under its recording lock. If the bounded worker refuses a
+// batch, keep it on this thread only until the outermost such lock is gone.
+thread_local! {
+    static RELEASE_FALLBACK: std::cell::RefCell<Option<Vec<Box<dyn std::any::Any + Send>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ReleaseScope {
+    outer: bool,
+    _local: std::marker::PhantomData<*const ()>,
+}
+
+impl ReleaseScope {
+    fn enter() -> Self {
+        let outer = RELEASE_FALLBACK
+            .try_with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.is_some() {
+                    return false;
+                }
+                *slot = Some(Vec::new());
+                true
+            })
+            .unwrap_or(false);
+        Self { outer, _local: std::marker::PhantomData }
+    }
+}
+
+impl Drop for ReleaseScope {
+    fn drop(&mut self) {
+        if self.outer {
+            // Release outside the TLS borrow too: destruction can reenter.
+            let Ok(batches) = RELEASE_FALLBACK.try_with(std::cell::RefCell::take) else { return };
+            if HOST_FAILING.load(Ordering::Acquire) {
+                std::mem::forget(batches);
+            } else {
+                drop(batches);
+            }
+        }
+    }
+}
+
+/// Lets `gone` go on the release thread: host objects whose last reference
+/// this may be, holding `bytes` of host memory. That release is the driver's
+/// destroy path, which can block in the kernel for tens of milliseconds, so it
+/// belongs on no thread a frame waits for (the lander, the submitting thread,
+/// the recording threads) and under no lock of ours.
+///
+/// The backlog is bounded ([`RELEASE_PENDING_MOST`]), and the caller never
+/// waits for the thread: what has no room, and everything where the thread
+/// could not be started, goes on this thread. Drop pool locks first and enter
+/// a [`ReleaseScope`] before taking an enclosing submission or list lock. On a
+/// failing host nothing is released at all ([`HOST_FAILING`]).
+pub(crate) fn release_later<T: Send + 'static>(gone: Vec<T>, bytes: u64) {
+    if !gone.is_empty() {
+        release_batches(release_queue(), [(gone, bytes)]);
+    }
+}
+
+/// Offer independent allocations separately so one refusal does not force the
+/// rest of a sweep onto the submitting thread.
+#[allow(dead_code)]
+pub(crate) fn release_each<T: Send + 'static>(gone: Vec<T>, size: impl Fn(&T) -> u64) {
+    if !gone.is_empty() {
+        release_batches(release_queue(), gone.into_iter().map(|item| {
+            let bytes = size(&item);
+            (item, bytes)
+        }));
+    }
+}
+
+pub(crate) fn release_queue() -> Option<&'static ReleaseQueue> {
+    static QUEUE: OnceLock<Option<ReleaseQueue>> = OnceLock::new();
+    QUEUE
+        .get_or_init(|| {
+            ReleaseQueue::start(RELEASE_PENDING_MOST, RELEASE_PENDING_BATCHES, &RELEASE_PENDING_BYTES, &HOST_FAILING)
+        })
+        .as_ref()
+}
+
+fn release_batches<T: Send + 'static>(queue: Option<&ReleaseQueue>, batches: impl IntoIterator<Item = (T, u64)>) {
+    for (gone, bytes) in batches {
+        let back = match queue {
+            Some(queue) => match queue.offer(gone, bytes) {
+                None => continue,
+                Some(back) => back,
+            },
+            None => gone,
+        };
+        if HOST_FAILING.load(Ordering::Acquire) {
+            std::mem::forget(back);
+        } else {
+            RELEASED_INLINE.fetch_add(1, Ordering::Relaxed);
+            let mut back = Some(back);
+            let _ = RELEASE_FALLBACK.try_with(|slot| {
+                if let Some(batches) = slot.borrow_mut().as_mut() {
+                    batches.push(Box::new(back.take().unwrap()));
+                }
+            });
+            drop(back);
+        }
+    }
+}
+
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -2458,6 +2645,7 @@ pub fn device_removed() -> bool {
 /// where it finds the removal, [`Host::relay_land`]); not waited for if
 /// another thread holds the line.
 pub fn log_removal_context() {
+    HOST_FAILING.store(true, Ordering::Release);
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if SAID.swap(true, Ordering::Relaxed) {
         return;
@@ -3041,6 +3229,7 @@ pub(crate) fn frame_thread() {
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    HOST_FAILING.store(true, Ordering::Release);
     let mut text = what.to_string();
     let mut removed = false;
     if let Some(host) = host() {
@@ -11992,6 +12181,7 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        let _releases = ReleaseScope::enter();
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
     }
 
@@ -12494,6 +12684,7 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+        let _releases = ReleaseScope::enter();
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
@@ -12640,6 +12831,7 @@ impl Host {
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
     fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
+        let _releases = ReleaseScope::enter();
         late_threads();
         self.sweep(true);
         let active = enter_submit_guard();
@@ -13887,6 +14079,7 @@ impl HostList {
         let started = std::time::Instant::now();
         self._alive.used();
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
+            let _releases = ReleaseScope::enter();
             self.clear();
         }
         self.open();
@@ -13909,6 +14102,7 @@ impl HostList {
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
+        let _releases = ReleaseScope::enter();
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
     }
@@ -24614,5 +24808,187 @@ mod fatal_tests {
         tracing::subscriber::with_default(Everything, || {
             assert_eq!(fatal_sink(), FatalSink::Log);
         });
+    }
+}
+
+#[cfg(test)]
+mod release_queue_tests {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Mutex;
+
+    use super::{
+        RELEASE_PENDING_BATCHES, RELEASE_PENDING_MOST, ReleaseQueue, ReleaseScope, release_batches, release_later,
+        release_queue,
+    };
+
+    fn leaked<T>(value: T) -> &'static T {
+        Box::leak(Box::new(value))
+    }
+
+    #[test]
+    fn the_release_backlog_is_bounded_in_bytes_and_batches_and_never_blocks_its_caller() {
+        use std::sync::mpsc;
+        use std::thread::ThreadId;
+        /// Says when its release starts, then holds the release thread
+        /// until the test lets it go.
+        struct Slow(mpsc::Sender<()>, mpsc::Receiver<()>, mpsc::Sender<ThreadId>);
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+                let _ = self.1.recv();
+                let _ = self.2.send(std::thread::current().id());
+            }
+        }
+        struct Quick(mpsc::Sender<ThreadId>);
+        impl Drop for Quick {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let wait = std::time::Duration::from_secs(5);
+        let here = std::thread::current().id();
+        let (pending, stopped) = (leaked(AtomicU64::new(0)), leaked(AtomicBool::new(false)));
+        let queue = ReleaseQueue::start(100, 1, pending, stopped).unwrap();
+        let (started, starts) = mpsc::channel();
+        let (gate, held) = mpsc::channel();
+        let (tx, released) = mpsc::channel();
+        assert!(queue.offer(vec![Slow(started, held, tx.clone())], 60).is_none());
+        starts.recv_timeout(wait).unwrap();
+        assert_eq!(pending.load(Ordering::Acquire), 60);
+        // No room in bytes: handed back at once, for the caller to release.
+        let back = queue.offer(vec![Quick(tx.clone())], 60).expect("past the byte bound");
+        assert_eq!(pending.load(Ordering::Acquire), 60);
+        drop(back);
+        assert_eq!(released.recv_timeout(wait).unwrap(), here);
+        // Room in bytes, and the one place in the line.
+        assert!(queue.offer(vec![Quick(tx.clone())], 40).is_none());
+        assert_eq!(pending.load(Ordering::Acquire), 100);
+        // No place in the line, whatever its bytes: handed back, not counted.
+        let back = queue.offer(vec![Quick(tx.clone())], 0).expect("past the batch bound");
+        assert_eq!((back.len(), pending.load(Ordering::Acquire)), (1, 100));
+        drop(back);
+        assert_eq!(released.recv_timeout(wait).unwrap(), here);
+        // The thread catches up: both batches go there, and the room is back.
+        gate.send(()).unwrap();
+        assert_ne!(released.recv_timeout(wait).unwrap(), here);
+        assert_ne!(released.recv_timeout(wait).unwrap(), here);
+        let deadline = std::time::Instant::now() + wait;
+        while pending.load(Ordering::Acquire) != 0 {
+            assert!(std::time::Instant::now() < deadline, "the backlog's count never came back");
+            std::thread::yield_now();
+        }
+        assert!(queue.offer(vec![Quick(tx)], 100).is_none());
+        assert_ne!(released.recv_timeout(wait).unwrap(), here);
+    }
+
+    #[test]
+    fn one_oversized_heap_can_wait_only_on_an_empty_queue() {
+        let (batches, receiver) = std::sync::mpsc::sync_channel(4);
+        let pending = leaked(AtomicU64::new(0));
+        let queue = ReleaseQueue {
+            batches,
+            pending,
+            most: RELEASE_PENDING_MOST,
+            stopped: leaked(AtomicBool::new(false)),
+        };
+        let large = 128 << 20;
+        assert!(queue.offer(1, large).is_none());
+        assert_eq!(queue.offer(2, large), Some(2));
+        assert_eq!(queue.offer(3, 1), Some(3));
+        assert_eq!(pending.load(Ordering::Acquire), large);
+        assert_eq!(receiver.try_recv().unwrap().1, large);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_large_trim_queues_individual_items_that_fit_even_after_a_refusal() {
+        let (batches, receiver) = std::sync::mpsc::sync_channel(4);
+        let pending = leaked(AtomicU64::new(0));
+        let queue = ReleaseQueue {
+            batches,
+            pending,
+            most: RELEASE_PENDING_MOST,
+            stopped: leaked(AtomicBool::new(false)),
+        };
+        release_batches(Some(&queue), [(1, 48 << 20), (2, 32 << 20), (3, 16 << 20)]);
+        assert_eq!(pending.load(Ordering::Acquire), RELEASE_PENDING_MOST);
+        let queued: Vec<_> = receiver
+            .try_iter()
+            .map(|(item, size)| (*item.downcast::<i32>().unwrap(), size))
+            .collect();
+        assert_eq!(queued, [(1, 48 << 20), (3, 16 << 20)]);
+    }
+
+    #[test]
+    fn a_disconnected_release_queue_returns_ownership_and_refunds_bytes() {
+        let (batches, receiver) = std::sync::mpsc::sync_channel(1);
+        drop(receiver);
+        let pending = leaked(AtomicU64::new(12));
+        let queue = ReleaseQueue {
+            batches,
+            pending,
+            most: 100,
+            stopped: leaked(AtomicBool::new(false)),
+        };
+        assert_eq!(queue.offer(vec![42], 32), Some(vec![42]));
+        assert_eq!(pending.load(Ordering::Acquire), 12);
+    }
+
+    #[test]
+    fn release_later_overflow_waits_for_the_outer_lock_and_allows_reentry() {
+        struct Probe(std::sync::Arc<Mutex<()>>, std::sync::Arc<AtomicBool>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                assert!(self.0.try_lock().is_ok());
+                let _nested = ReleaseScope::enter();
+                self.1.store(true, Ordering::Release);
+            }
+        }
+        let lock = std::sync::Arc::new(Mutex::new(()));
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        {
+            let _outer = ReleaseScope::enter();
+            let _held = lock.lock().unwrap();
+            {
+                let _inner = ReleaseScope::enter();
+                let (batches, _receiver) = std::sync::mpsc::sync_channel(1);
+                let pending = leaked(AtomicU64::new(1));
+                let queue = ReleaseQueue {
+                    batches,
+                    pending,
+                    most: 1,
+                    stopped: leaked(AtomicBool::new(false)),
+                };
+                release_batches(Some(&queue), [(Probe(lock.clone(), done.clone()), 1)]);
+            }
+            assert!(!done.load(Ordering::Acquire));
+        }
+        assert!(done.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_failing_host_releases_nothing_and_holds_nobody_up() {
+        let (pending, stopped) = (leaked(AtomicU64::new(0)), leaked(AtomicBool::new(false)));
+        let queue = ReleaseQueue::start(100, 4, pending, stopped).unwrap();
+        stopped.store(true, Ordering::Release);
+        let object = std::sync::Arc::new(());
+        // Neither handed back for the caller to release nor queued.
+        assert!(queue.offer(vec![object.clone()], 10).is_none());
+        assert_eq!(std::sync::Arc::strong_count(&object), 2);
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn release_later_uses_the_dedicated_thread_and_accounts_the_bytes() {
+        let before = super::RELEASE_PENDING_BYTES.load(Ordering::Acquire);
+        release_later(vec![vec![1u8, 2, 3]], 16);
+        assert!(release_queue().is_some());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while super::RELEASE_PENDING_BYTES.load(Ordering::Acquire) != before {
+            assert!(std::time::Instant::now() < deadline, "the queued bytes were never released");
+            std::thread::yield_now();
+        }
+        assert_eq!(RELEASE_PENDING_BATCHES, 256);
+        assert_eq!(RELEASE_PENDING_MOST, 64 << 20);
     }
 }

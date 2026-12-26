@@ -123,6 +123,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TRANSITION_RUNS",
     "LARP_COALESCE_LIST_BARRIERS",
     "LARP_COALESCE_MIXED_BARRIERS",
+    // Ray tracing VRAM savings (`larp-gpu` `heaps` / `rt`): choose backing
+    // heaps and transient buffer reuse at allocation time, never a shader or
+    // pipeline description.
+    "LARP_RT_SLAB_HEAPS",
+    "LARP_RT_TRANSIENT_POOL",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -1019,6 +1024,22 @@ mod tests {
             .env
             .extend(blob_env([(OsString::from("LARP_INPUT_SCRIPT_2"), OsString::from("x"))].into_iter()));
         assert!(decode(&bytes, &longer.identity()).is_none(), "a longer name changes the identity");
+    }
+
+    #[test]
+    fn rt_memory_runtime_switches_preserve_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["LARP_RT_SLAB_HEAPS", "LARP_RT_TRANSIENT_POOL"] {
+            assert!(RUNTIME_ONLY.contains(&key), "{key}");
+            assert!(!affects_blobs(OsStr::new(key)), "{key}");
+            for value in ["0", "1", "off", "false"] {
+                let mut changed = base.clone();
+                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(base.identity(), changed.identity());
+                assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+            }
+        }
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a
