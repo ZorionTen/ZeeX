@@ -39,11 +39,13 @@ Ghosting is a separate paused issue and is not part of this backlog.
      guards exports (VODKA's `Live` mode plus extras). Only report/verify
      counters and the kill switch are missing. Downgraded to diagnostic only.
 
-4. **Barrier coalescing — `LARP_TRANSITION_RUNS`, `LARP_COALESCE_LIST_BARRIERS`, `LARP_BARRIER_MERGE`**
-   - VODKA `larp-gpu/src/barriers.rs`; combines adjacent texture transitions
-     and compatible barriers per command list, with depth/color-pair care.
-   - Targets GPU bubbles on a 98–99% busy card. Medium-large change; preserve
-     VODKA's split-barrier and depth-twin correctness rules. **Medium-high / medium-high risk.**
+4. **Barrier coalescing — `LARP_TRANSITION_RUNS`, `LARP_COALESCE_LIST_BARRIERS`, `LARP_BARRIER_MERGE`, `LARP_COALESCE_MIXED_BARRIERS` — IMPLEMENTED (not yet game-lap-verified)**
+   - Ported from VODKA `larp-gpu/src/barriers.rs`: adjacent transition runs,
+     global merge/subsumption with `NO_ACCESS`/split-barrier guards, mixed
+     texture/global prefix batches, per-list barrier queueing with flush
+     discipline, and the four runtime switches (all default on, `0`/`off`
+     kill switches). Unit tests cover merge/runs/batch rules; not yet checked
+     on a game lap. **Medium-high / medium-high risk.**
 
 5. **Ray-tracing VRAM compaction and slabs — `LARP_RT_COMPACT_PREBUILT`, `LARP_RT_COMPACT_MOST`, `LARP_RT_SLAB_HEAPS`, `LARP_RT_TRANSIENT_POOL`**
    - VODKA `rt.rs` / `rt/`; changelog 0.7.7: peak RT **391 vs 729 MB**,

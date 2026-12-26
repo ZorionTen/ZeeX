@@ -4683,6 +4683,7 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        list.flush_pending_barriers();
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -4819,6 +4820,7 @@ impl State {
     /// frame's operations, for [`State::cells_after`].
     #[cfg(feature = "diagnostics")]
     fn cells_before(&self, list: &HostList) -> Option<(u64, usize, u64)> {
+        list.flush_pending_barriers();
         let target = *self.targets.first()?;
         let texture = crate::resource::host_made(target as This)?;
         let (on, of, slot) = CELLS_READ.with(std::cell::Cell::get);
@@ -4837,6 +4839,7 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         let Some((op, target, before)) = before else { return };
         let Some(texture) = crate::resource::host_made(target as This) else { return };
+        list.flush_pending_barriers();
         let Some(after) = crate::capture::probe_cells(&list.list, texture) else { return };
         crate::capture::cells_of_draw(op, target, before, after);
         CELLS_READ.with(|c| c.set((std::ptr::from_ref(list) as usize, target, after)));
@@ -4853,6 +4856,7 @@ impl State {
     #[cfg(feature = "diagnostics")]
     fn draw_bytes(&self, list: &HostList, arguments: Option<crate::capture::ByteView>) {
         let Some(wanted) = crate::capture::bytes_wanted() else { return };
+        list.flush_pending_barriers();
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
         let mut arguments = arguments;
         // (The draw's line: the dump's own wait adds one.)
@@ -5542,6 +5546,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        list.flush_pending_barriers();
         if self.masked_out() {
             return;
         }
@@ -6938,6 +6943,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        list.flush_pending_barriers();
         if self.masked_out() {
             return;
         }
@@ -7214,6 +7220,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        list.flush_pending_barriers();
         if self.masked_out() {
             return;
         }
@@ -7288,6 +7295,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> Prepare {
+        list.flush_pending_barriers();
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]

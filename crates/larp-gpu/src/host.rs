@@ -4713,6 +4713,12 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
+    /// True while `pending_barriers` holds coalesced title barriers not yet
+    /// recorded into `list7` ([`HostList::queue_barriers`]).
+    has_pending_barriers: std::sync::atomic::AtomicBool,
+    /// Coalesced title barriers waiting for the next GPU-observable command
+    /// or list close ([`HostList::queue_barriers`], [`HostList::flush_pending_barriers`]).
+    pending_barriers: Mutex<crate::barriers::Batch>,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -9588,6 +9594,8 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
+                has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
+                pending_barriers: Mutex::default(),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
@@ -13837,6 +13845,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.flush_pending_barriers();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -13845,6 +13854,7 @@ impl HostList {
         // After everything else the list records.
         self.own_back();
         crate::cardzones::close(self);
+        self.flush_pending_barriers();
         let open = self.pix_depth.swap(0, Ordering::Relaxed);
         for _ in 0..open {
             // SAFETY: an open host list; balances open BeginEvent calls before Close.
@@ -13953,6 +13963,9 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
+        if self.has_pending_barriers.swap(false, Ordering::Relaxed) {
+            self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
@@ -14165,6 +14178,7 @@ impl HostList {
             from
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
+        self.flush_pending_barriers();
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
     }
@@ -14184,6 +14198,7 @@ impl HostList {
             })
             .collect();
         if !barriers.is_empty() {
+            self.flush_pending_barriers();
             // SAFETY: an open list and live textures (`away`).
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
@@ -14231,6 +14246,7 @@ impl HostList {
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
+        self.flush_pending_barriers();
         record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
         true
@@ -14275,10 +14291,13 @@ impl HostList {
         let Some(plane) = &twin.plane else { return };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
+            self.flush_pending_barriers();
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
+            self.flush_pending_barriers();
             record_plane_pass(&self.list, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
+            self.flush_pending_barriers();
             crate::barriers::record_textures(&self.list, &[back]);
         });
         self.pass_state.store(true, Ordering::Relaxed);
@@ -14371,6 +14390,7 @@ impl HostList {
             let started = std::time::Instant::now();
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
             if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
+                self.flush_pending_barriers();
                 // SAFETY: an open list and our query heap.
                 unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
             }
@@ -14400,6 +14420,7 @@ impl HostList {
     fn marker(&self, what: String, range: Option<(u64, u64)>) {
         let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
         const UNICODE: u32 = 0;
+        self.flush_pending_barriers();
         // SAFETY: an open list; the marker is copied when recorded.
         unsafe {
             self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
@@ -14420,6 +14441,7 @@ impl HostList {
             {
                 let at = _notes.len() as u32;
                 if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
+                    self.flush_pending_barriers();
                     // SAFETY: an open list and our query heap.
                     unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
                 }
@@ -14428,6 +14450,7 @@ impl HostList {
         } else {
             std::borrow::Cow::Borrowed(name)
         };
+        self.flush_pending_barriers();
         crate::pix::with_utf16_nul(&text, |wide| {
             // SAFETY: an open host list; the runtime copies the UTF-16LE buffer on record.
             unsafe {
@@ -14445,6 +14468,7 @@ impl HostList {
 
     /// Records a title PIX `BeginEvent` with UTF-16LE NUL-terminated `name`.
     pub(crate) fn pix_begin_event(&self, name: &str) {
+        self.flush_pending_barriers();
         crate::pix::with_utf16_nul(name, |wide| {
             // SAFETY: an open host list; the runtime copies the UTF-16LE buffer on record.
             unsafe {
@@ -14465,6 +14489,7 @@ impl HostList {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1))
             .is_ok()
         {
+            self.flush_pending_barriers();
             // SAFETY: an open host list with a matching open BeginEvent on this list.
             unsafe { self.list.EndEvent() };
         }
@@ -14518,6 +14543,44 @@ impl HostList {
         self.has_barrier.store(true, Ordering::Relaxed);
     }
 
+    /// Queues an enhanced barrier batch on this open list so back-to-back
+    /// barriers with no intervening GPU work coalesce into one `Barrier` call.
+    pub(crate) fn queue_barriers(
+        &self,
+        globals: &[crate::barriers::Global],
+        textures: &[crate::barriers::Texture],
+    ) {
+        let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.try_merge(globals, textures) {
+            pending.record(&self.list7);
+            pending.clear();
+            let _ = pending.try_merge(globals, textures);
+        }
+        self.has_pending_barriers.store(true, Ordering::Relaxed);
+    }
+
+    /// Flushes any coalesced enhanced barriers onto `self.list7` before a GPU
+    /// action, legacy barrier, timestamp query, or list close.
+    #[inline(always)]
+    pub(crate) fn flush_pending_barriers(&self) {
+        if !self.has_pending_barriers.load(Ordering::Relaxed) {
+            return;
+        }
+        self.flush_pending_barriers_slow();
+    }
+
+    #[cold]
+    fn flush_pending_barriers_slow(&self) {
+        if !self.has_pending_barriers.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        // As on a merge conflict, record synchronously while this list
+        // owns the batch. Keep both Vec allocations for its next barrier.
+        let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        pending.record(&self.list7);
+        pending.clear();
+    }
+
     /// Whether nothing recorded since the list was opened does any work:
     /// no draw or dispatch (the first keeps its pipeline), no copy, clear,
     /// upload or resolve (they defer a step or name a texture), no barrier
@@ -14549,6 +14612,7 @@ impl HostList {
     /// `at_close.run(false)`.
     fn skippable_after_steps(&self) -> bool {
         !self.has_barrier.load(Ordering::Relaxed)
+            && !self.has_pending_barriers.load(Ordering::Relaxed)
             && !self.queries.has_work()
             && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
@@ -14634,6 +14698,7 @@ impl HostList {
         let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
             | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        self.flush_pending_barriers();
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
@@ -15058,6 +15123,7 @@ impl HostList {
             Dest: at + offset,
             Value: 0,
         });
+        self.flush_pending_barriers();
         // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList2); the
         // buffer is the list's own and in the common state at the start of
         // every recording.
@@ -15088,6 +15154,7 @@ impl HostList {
         else {
             return;
         };
+        self.flush_pending_barriers();
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -20680,6 +20747,7 @@ impl Host {
                 read.extend(there);
                 unread.extend(from);
             }
+            copy.flush_pending_barriers();
             crate::barriers::record_textures(list, &read);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
@@ -20690,10 +20758,12 @@ impl Host {
                 *state = next;
             };
             if whole {
+                copy.flush_pending_barriers();
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
             }
             if drawn {
+                copy.flush_pending_barriers();
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
@@ -20704,6 +20774,7 @@ impl Host {
             }
             let capture = crate::capture::wanted(frame)
                 .then(|| {
+                    copy.flush_pending_barriers();
                     if drawn {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                         crate::capture::read_back(&self.device, list, &back)
@@ -20716,18 +20787,34 @@ impl Host {
             let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
             if let Some((before, after)) = to_overlay {
                 debug_assert_eq!(before, state);
+                copy.flush_pending_barriers();
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             // The layer's panel over the frame, if one shows.
             let overlay =
-                if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+                if overlay_shown {
+                    copy.flush_pending_barriers();
+                    crate::overlay::record(self, list, &back, format, width, height)
+                } else {
+                    None
+                };
             #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
+            let probe = if slot.is_some() {
+                None
+            } else {
+                copy.flush_pending_barriers();
+                crate::capture::probe(&self.device, list, texture)
+            };
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
-            let rows = crate::passrec::rows(list, texture, frame);
+            let rows = {
+                copy.flush_pending_barriers();
+                crate::passrec::rows(list, texture, frame)
+            };
+            copy.flush_pending_barriers();
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {
+                copy.flush_pending_barriers();
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             crate::cardzones::layer_close(list);
@@ -23607,6 +23694,8 @@ pub(crate) mod pix_test_support {
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
+            has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
+            pending_barriers: Mutex::default(),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
@@ -23682,6 +23771,19 @@ pub(crate) mod pix_test_support {
                 MockListPixOp::Close,
             ]
         );
+    }
+
+    #[test]
+    fn queued_barriers_guard_skippable_and_clear_resets_the_pending_batch() {
+        let (host_list, _log) = mock_host_list();
+        assert!(host_list.skippable_after_steps());
+        host_list.queue_barriers(&[crate::barriers::FULL], &[]);
+        assert!(host_list.has_pending_barriers.load(Ordering::Relaxed));
+        assert!(!host_list.skippable_after_steps());
+        host_list.clear();
+        assert!(!host_list.has_pending_barriers.load(Ordering::Relaxed));
+        assert!(host_list.pending_barriers.lock().unwrap().is_empty());
+        assert!(host_list.skippable_after_steps());
     }
 
     #[test]

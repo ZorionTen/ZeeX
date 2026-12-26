@@ -1831,10 +1831,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             } else {
                 made_here = true;
                 crate::cardzones::own(list, CARD_UPSCALING);
+                list.flush_pending_barriers();
                 let made = {
                     let _held = lock();
                     make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
                 };
+                list.flush_pending_barriers();
                 *refused = made.is_none().then_some(asked);
                 let feature = made.map(Arc::new);
                 let old = std::mem::replace(&mut *slot, feature.clone());
@@ -1885,7 +1887,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
+            list.flush_pending_barriers();
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+            list.flush_pending_barriers();
             feature.history.evaluated(dispatch, result);
             (result, reset)
         };

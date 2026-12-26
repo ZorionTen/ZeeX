@@ -807,6 +807,7 @@ pub(crate) fn draw_bytes(
         *guard = Some(Bytes { buffer, next: 0, draws: Vec::new(), full: 0 });
     }
     let Some(bytes) = guard.as_mut() else { return };
+    list.flush_pending_barriers();
     let mut barrier = false;
     let mut reads = Vec::with_capacity(views.len());
     for v in views {
@@ -833,6 +834,7 @@ pub(crate) fn draw_bytes(
                 crate::barriers::wait(list, crate::barriers::Wait::Dump);
                 barrier = true;
             }
+            list.flush_pending_barriers();
             // SAFETY: an open list; both buffers live, the ranges inside
             // them (cut above).
             unsafe { list.list.CopyBufferRegion(&bytes.buffer, slot * BYTES_SLOT, &buffer, offset, n) };

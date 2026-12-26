@@ -294,6 +294,7 @@ impl Queries {
     fn end_segment(&mut self, list: &crate::host::HostList) {
         let Some(slot) = self.segment.take() else { return };
         let chunk = &self.chunks[(slot / CHUNK) as usize];
+        list.flush_pending_barriers();
         // SAFETY: an open list; our heap, the slot begun on it.
         unsafe {
             list.list
@@ -593,6 +594,7 @@ pub(crate) fn close(list: &crate::host::HostList) {
         if from >= used {
             break;
         }
+        list.flush_pending_barriers();
         // SAFETY: an open list; our heap and read-back buffer, the slots
         // begun and ended on this list.
         unsafe {

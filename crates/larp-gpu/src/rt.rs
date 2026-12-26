@@ -571,6 +571,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+    list.flush_pending_barriers();
     // SAFETY: an open list of ours and live buffers.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -2412,6 +2413,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             copy_positions.then_some(&ready.copies.pool),
         );
         let pre_barriers = pre_targets.map(uav_barrier_for);
+        l.flush_pending_barriers();
         l.note_rt_write();
         l.noted_barrier();
         structure_copy_wait(l, crate::barriers::Wait::StructureCopyBefore);
@@ -3138,6 +3140,7 @@ mod indexed_table_tests {
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    l.flush_pending_barriers();
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -3873,6 +3876,7 @@ fn give_sizes(
     jobs: &[Job],
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
+    l.flush_pending_barriers();
     if let Some(post) = post {
         // SAFETY: an open list; the buffer was written by this list's builds.
         unsafe {
@@ -3999,6 +4003,7 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
+    l.flush_pending_barriers();
     l.used_pipeline("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
@@ -4204,6 +4209,7 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
 /// named the copy stage. On Windows the UAV barriers are enough, and nothing
 /// is recorded.
 fn structure_copy_wait(l: &HostList, wait: crate::barriers::Wait) {
+    l.flush_pending_barriers();
     if crate::host::on_wine() {
         crate::barriers::wait(l, wait);
     }
