@@ -2166,6 +2166,7 @@ impl Presenting {
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
+            && !crate::planes::colour_filter_active()
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
@@ -2247,6 +2248,7 @@ impl Presenting {
         let (size, format) = self.window;
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
+            && !crate::planes::colour_filter_active()
             && crate::planes::aspect_viewport(size).is_none();
         struct LiveProxyShow<'a> {
             presenting: &'a mut Presenting,
@@ -3161,6 +3163,7 @@ pub(crate) fn present(
         && format == DXGI_FORMAT_R8G8B8A8_UNORM
         && window == size
         && !crate::planes::exposure_active()
+        && !crate::planes::colour_filter_active()
         && crate::planes::aspect_viewport(window).is_none();
     if let Some(proxy) = proxy.as_deref_mut().filter(|_| !use_proxy) {
         if generator == Generator::Fsr {

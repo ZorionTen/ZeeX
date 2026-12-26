@@ -641,7 +641,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::Vignette,
         choices: SWITCH,
         when: When::Now,
-        env: None,
+        env: Some("LARP_VIGNETTE"),
     },
     Setting {
         key: "film_grain",
@@ -867,14 +867,15 @@ mod picture_effect_tests {
     }
 
     #[test]
-    fn the_screen_effects_are_switches_of_the_menu_and_the_file_with_no_variable() {
-        for (key, target) in
-            [("vignette", Target::Vignette), ("film_grain", Target::FilmGrain), ("lens_flares", Target::LensFlares)]
-        {
+    fn the_screen_effects_are_switches_of_the_menu_and_the_file() {
+        for (key, target, var) in [
+            ("vignette", Target::Vignette, Some("LARP_VIGNETTE")),
+            ("film_grain", Target::FilmGrain, None),
+            ("lens_flares", Target::LensFlares, None),
+        ] {
             let s = option(key);
             assert_eq!(s.target, target);
-            // F10 and settings.ini only: no variable for a look of the title's.
-            assert_eq!(s.env, None);
+            assert_eq!(s.env, var, "{key}");
             assert_eq!(s.when, When::Now);
             assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
             // Left at default, the effect is as the title draws it.

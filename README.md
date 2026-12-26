@@ -32,7 +32,7 @@ The launcher is the supported path for setup, settings and Play; direct
    the engine sat in the game root. See [docs/paths.md](docs/paths.md).
 3. Keep the runtime folders `<game>\shader-replace` and `<game>\cache` in place.
 4. Play through the launcher, or use `PLAY - keep saves.cmd` for normal play.
-5. Safe Mode is explicit only: the launcher toggle under **General → Startup**
+5. Safe Mode is explicit only: the launcher toggle under **Advanced → Startup**
    starts a conservative session and is never turned on automatically after a
    crash. Turn it off for normal play.
 

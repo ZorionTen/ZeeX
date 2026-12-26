@@ -1890,10 +1890,26 @@ mod tests {
 
     #[test]
     fn the_effect_rows_and_motion_blur_have_no_variable() {
-        for key in ["vignette", "film_grain", "lens_flares", "motion_blur"] {
+        for key in ["film_grain", "lens_flares", "motion_blur"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert_eq!(def.env, None, "{key}");
             assert!(env(def, &mut Vec::new()).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_vignette_has_its_variable_and_takes_the_switch_words() {
+        let def = SETTINGS.iter().find(|s| s.key == "vignette").unwrap();
+        assert_eq!(def.env, Some("LARP_VIGNETTE"));
+        const VAR: &str = "LARP_TEST_VIGNETTE_SWITCH";
+        for on in ["1", "on", " True ", "yes"] {
+            assert_eq!(from_env("vignette", VAR, on), Some(1.0), "{on:?}");
+        }
+        for off in ["0", "off", " FALSE ", "no"] {
+            assert_eq!(from_env("vignette", VAR, off), Some(0.0), "{off:?}");
+        }
+        for junk in ["", "2", "maybe", "0.5"] {
+            assert_eq!(from_env("vignette", VAR, junk), None, "{junk:?}");
         }
     }
 

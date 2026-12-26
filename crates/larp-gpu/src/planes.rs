@@ -25,7 +25,7 @@
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
@@ -40,6 +40,13 @@ cbuffer Params : register(b0) {
     float paper_white_nits;
     uint flags;
     float bar_u_scale;
+    float g_red;
+    float g_green;
+    float g_blue;
+    float g_highlights;
+    float g_saturation;
+    float g_vibrance;
+    float g_contrast;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -61,6 +68,45 @@ float3 linear_to_pq(float3 nits) {
     float3 y = saturate(nits / 10000.0);
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
+float3 decode_srgb(float3 v) {
+    float3 low = v * (1.0 / 12.92);
+    float3 high = pow((v + 0.055) / 1.055, 2.4);
+    return lerp(low, high, step(0.04045, v));
+}
+float3 encode_srgb(float3 v) {
+    float3 low = v * 12.92;
+    float3 high = 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+    return lerp(low, high, step(0.0031308, v));
+}
+float3 rec2020_to_rec709(float3 v) {
+    return float3(
+        dot(float3(1.6605, -0.5876, -0.0728), v),
+        dot(float3(-0.1246, 1.1329, -0.0083), v),
+        dot(float3(-0.0182, -0.1006, 1.1187), v)
+    );
+}
+float3 rec709_to_rec2020(float3 v) {
+    return float3(
+        dot(float3(0.6274, 0.3293, 0.0433), v),
+        dot(float3(0.0691, 0.9195, 0.0114), v),
+        dot(float3(0.0164, 0.0880, 0.8956), v)
+    );
+}
+// The colour filter on linear light, sRGB-encoded out (contrast curve included).
+float3 grade_linear(float3 v) {
+    const float3 luma = float3(0.2126, 0.7152, 0.0722);
+    float energy = pow(max(dot(v, luma), 0.0), 1.0 / 2.2);
+    float fade = saturate((energy - 0.6) / 0.4);
+    v *= lerp(float3(1.0, 1.0, 1.0), float3(g_red, g_green, g_blue), 1.0 - g_highlights * fade);
+    float brightest = max(max(v.r, v.g), v.b);
+    float darkest = min(min(v.r, v.g), v.b);
+    float strength = (brightest - darkest) / max(brightest, 1e-6);
+    float factor = g_saturation * (1.0 + g_vibrance * (1.0 - strength));
+    float grey = dot(v, luma);
+    float3 encoded = clamp(encode_srgb(clamp(grey + (v - grey) * factor, 0.0, 1.0)), 0.0, 1.0);
+    float3 a = pow(encoded, g_contrast.xxx);
+    return a / (a + pow(1.0 - encoded, g_contrast.xxx));
 }
 float4 texel(Corner c) : SV_Target {
     // bar_u_scale != 0: a 16:9 interface plane over a native output of
@@ -96,6 +142,18 @@ float4 texel(Corner c) : SV_Target {
         col.rgb = linear_to_pq(lin2020 * paper_white_nits);
         return col;
     }
+    // flags & 4: colour filter on the base plane (HDR10 PQ Rec.2020 or SDR)
+    if ((flags & 4u) != 0u) {
+        if ((flags & 1u) != 0u) {
+            float3 light = pq_to_linear(col.rgb) / paper_white_nits;
+            float3 v = max(rec2020_to_rec709(light), 0.0);
+            float scale = max(max(max(v.r, v.g), v.b), 1.0);
+            float3 graded = decode_srgb(grade_linear(v / scale)) * scale;
+            col.rgb = linear_to_pq(rec709_to_rec2020(graded) * paper_white_nits);
+        } else {
+            col.rgb = grade_linear(decode_srgb(saturate(col.rgb)));
+        }
+    }
     if (exposure_mul != 1.0) {
         if ((flags & 1u) != 0u) {
             col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
@@ -110,6 +168,106 @@ float4 texel(Corner c) : SV_Target {
 
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
+
+/// The colour filter's gains and parameters (PengVIn `colour.toml` defaults).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grade {
+    pub gains: [f32; 3],
+    pub highlights: f32,
+    pub saturation: f32,
+    pub vibrance: f32,
+    pub contrast: f32,
+}
+
+impl Grade {
+    pub const DEFAULT: Self = Self {
+        gains: [0.77830958, 1.02414218, 1.41364122],
+        highlights: 0.7,
+        saturation: 1.0,
+        vibrance: 0.35,
+        contrast: 1.12,
+    };
+
+    /// The seven constants in the order the plane shader reads them.
+    pub fn constants(self) -> [f32; 7] {
+        [
+            self.gains[0],
+            self.gains[1],
+            self.gains[2],
+            self.highlights,
+            self.saturation,
+            self.vibrance,
+            self.contrast,
+        ]
+    }
+
+    /// CPU reference of the shader's grade, sRGB-encoded in and out.
+    pub fn apply(&self, encoded: [f32; 3]) -> [f32; 3] {
+        let linear = encoded.map(decode_srgb);
+        let graded = self.linear(linear);
+        graded.map(|v| self.curve(encode_srgb(v)))
+    }
+
+    fn linear(&self, c: [f32; 3]) -> [f32; 3] {
+        const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+        let luma = |c: [f32; 3]| (0..3).map(|k| c[k] * LUMA[k]).sum::<f32>();
+        let l = luma(c).max(0.0);
+        let fade = ((l.powf(1.0 / 2.2) - 0.6) / 0.4).clamp(0.0, 1.0);
+        let kept = 1.0 - self.highlights * fade;
+        let c = [0, 1, 2].map(|k| c[k] * (1.0 + (self.gains[k] - 1.0) * kept));
+        let l = luma(c);
+        let max = c[0].max(c[1]).max(c[2]);
+        let min = c[0].min(c[1]).min(c[2]);
+        let s = (max - min) / max.max(1.0e-6);
+        let factor = self.saturation * (1.0 + self.vibrance * (1.0 - s));
+        c.map(|v| (l + (v - l) * factor).clamp(0.0, 1.0))
+    }
+
+    fn curve(&self, e: f32) -> f32 {
+        let e = e.clamp(0.0, 1.0);
+        let a = e.powf(self.contrast);
+        let b = (1.0 - e).powf(self.contrast);
+        a / (a + b)
+    }
+}
+
+fn decode_srgb(e: f32) -> f32 {
+    let e = e.clamp(0.0, 1.0);
+    if e > 0.04045 { ((e + 0.055) / 1.055).powf(2.4) } else { e / 12.92 }
+}
+
+fn encode_srgb(l: f32) -> f32 {
+    if l > 0.0031308 { 1.055 * l.powf(1.0 / 2.4) - 0.055 } else { l * 12.92 }
+}
+
+/// The present colour filter (`LARP_COLOR_FILTER`), off by default.
+static COLOUR_FILTER: AtomicBool = AtomicBool::new(false);
+
+/// Sets whether the present colour filter is active.
+pub fn ask_colour_filter(on: bool) {
+    COLOUR_FILTER.store(on, Ordering::Relaxed);
+}
+
+/// Whether the present colour filter is active.
+pub fn colour_filter_active() -> bool {
+    COLOUR_FILTER.load(Ordering::Relaxed)
+}
+
+/// The plane shader's flags: bit 1 HDR10 base, bit 2 SDR UI over HDR, bit 4
+/// colour filter on the unblended base plane.
+fn plane_flags(hdr: bool, blend: bool, filter: bool) -> u32 {
+    let mut flags = if hdr && blend {
+        2
+    } else if hdr {
+        1
+    } else {
+        0
+    };
+    if !blend && filter {
+        flags |= 4;
+    }
+    flags
+}
 
 /// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, 0.0 = off).
 pub fn ask_exposure(ev: f64) {
@@ -197,7 +355,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 4,
+                        Num32BitValues: 11,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -466,13 +624,7 @@ pub(crate) fn record(
         let hdr = crate::hdr::hdr_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
+        let flags = plane_flags(hdr, blend, colour_filter_active());
         let window_viewport = aspect_viewport(size);
         let vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -487,7 +639,15 @@ pub(crate) fn record(
             let source = plane.GetDesc();
             bar_u_scale = interface_u_scale(size, [source.Width, u64::from(source.Height)]);
         }
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits()];
+        let grade = Grade::DEFAULT.constants();
+        let mut constants = [0u32; 11];
+        constants[0] = exposure_mul.to_bits();
+        constants[1] = paper_white.to_bits();
+        constants[2] = flags;
+        constants[3] = bar_u_scale.to_bits();
+        for (i, value) in grade.iter().enumerate() {
+            constants[4 + i] = value.to_bits();
+        }
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
@@ -584,5 +744,78 @@ mod tests {
     #[test]
     fn aspect_viewport_fills_a_native_32_10_window() {
         assert!(aspect_viewport_for([3840, 1200], [3840, 1200]).is_none());
+    }
+
+    #[test]
+    fn the_default_grade_constants_are_in_shader_order() {
+        let grade = Grade::DEFAULT;
+        assert_eq!(grade.gains, [0.77830958, 1.02414218, 1.41364122]);
+        let constants = grade.constants();
+        assert_eq!(constants, [0.77830958, 1.02414218, 1.41364122, 0.7, 1.0, 0.35, 1.12]);
+        assert_eq!(
+            constants.map(f32::to_bits),
+            [
+                0.77830958f32.to_bits(),
+                1.02414218f32.to_bits(),
+                1.41364122f32.to_bits(),
+                0.7f32.to_bits(),
+                1.0f32.to_bits(),
+                0.35f32.to_bits(),
+                1.12f32.to_bits(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_neutral_grade_leaves_colour_unchanged() {
+        let neutral = Grade { gains: [1.0; 3], highlights: 0.0, saturation: 1.0, vibrance: 0.0, contrast: 1.0 };
+        for c in [[0.5, 0.5, 0.5], [0.25, 0.5, 0.75], [1.0, 0.0, 0.0]] {
+            let got = neutral.apply(c);
+            for k in 0..3 {
+                assert!((got[k] - c[k]).abs() < 1e-4, "{c:?}: {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_default_grade_is_non_neutral_and_its_white_balance_cools_and_greens() {
+        let c = [0.5, 0.5, 0.5];
+        let got = Grade::DEFAULT.apply(c);
+        assert!(got != c);
+        // Red gain below 1, blue above: the warm tint is reduced.
+        assert!(got[0] < c[0], "{got:?}");
+        assert!(got[2] > c[2], "{got:?}");
+        assert!((got.iter().sum::<f32>() - 1.5).abs() > 0.01, "{got:?}");
+    }
+
+    #[test]
+    fn the_plane_flags_mark_only_the_unblended_base_plane() {
+        // SDR.
+        assert_eq!(plane_flags(false, false, false), 0);
+        assert_eq!(plane_flags(false, false, true), 4);
+        assert_eq!(plane_flags(false, true, false), 0);
+        assert_eq!(plane_flags(false, true, true), 0);
+        // HDR10: base plane bit 1, blended UI bit 2; only the base is graded.
+        assert_eq!(plane_flags(true, false, false), 1);
+        assert_eq!(plane_flags(true, false, true), 5);
+        assert_eq!(plane_flags(true, true, false), 2);
+        assert_eq!(plane_flags(true, true, true), 2);
+    }
+
+    #[test]
+    fn the_plane_shader_compiles() {
+        use windows::core::s;
+        assert!(crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).is_ok());
+        assert!(crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).is_ok());
+    }
+
+    #[test]
+    fn the_colour_filter_switch_round_trips() {
+        let before = colour_filter_active();
+        ask_colour_filter(true);
+        assert!(colour_filter_active());
+        ask_colour_filter(false);
+        assert!(!colour_filter_active());
+        ask_colour_filter(before);
     }
 }
