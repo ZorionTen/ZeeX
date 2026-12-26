@@ -128,6 +128,12 @@ const RUNTIME_ONLY: &[&str] = &[
     // pipeline description.
     "LARP_RT_SLAB_HEAPS",
     "LARP_RT_TRANSIENT_POOL",
+    // Prebuilt-structure auto-compaction (`larp-gpu` `rt`): whether an eligible rehydrated
+    // bottom level gets a smaller lease and how many candidates/slab segregation it uses.
+    // Read when recording ray-tracing structure builds, never when describing a pipeline.
+    "LARP_RT_COMPACT_PREBUILT",
+    "LARP_RT_COMPACT_MOST",
+    "LARP_RT_COMPACT_SEGREGATE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -1030,7 +1036,13 @@ mod tests {
     fn rt_memory_runtime_switches_preserve_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for key in ["LARP_RT_SLAB_HEAPS", "LARP_RT_TRANSIENT_POOL"] {
+        for key in [
+            "LARP_RT_SLAB_HEAPS",
+            "LARP_RT_TRANSIENT_POOL",
+            "LARP_RT_COMPACT_PREBUILT",
+            "LARP_RT_COMPACT_MOST",
+            "LARP_RT_COMPACT_SEGREGATE",
+        ] {
             assert!(RUNTIME_ONLY.contains(&key), "{key}");
             assert!(!affects_blobs(OsStr::new(key)), "{key}");
             for value in ["0", "1", "off", "false"] {

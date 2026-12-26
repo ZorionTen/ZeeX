@@ -59,10 +59,48 @@ Ghosting is a separate paused issue and is not part of this backlog.
      with `ReleaseScope` fallback, and slab-size policy for cards under
      10 GiB dedicated VRAM. Unit tests cover switch parsing, heap kind
      selection, spare reuse/caps, pressure drain, and release queue bounds.
-   - **Later:** `LARP_RT_COMPACT_PREBUILT`, `LARP_RT_COMPACT_MOST`,
-     stale-table release and compaction switches. ZeeX has host-side
-     clone/compact but none of the compaction switches. Useful if RT is
-     active; cuts VRAM eviction stalls. **Medium-high / medium.**
+   - **Stage 2 implemented (not yet game-lap-verified):**
+     `LARP_RT_COMPACT_PREBUILT` auto-compacts eligible, non-updatable,
+     `ALLOW_COMPACTION`-flagged rehydrated bottom levels into a fresh,
+     smaller lease once their card-written compacted size clears a 10%
+     savings threshold and an 8-frame age gate (the latter a no-op in
+     ZeeX today — it only applies to VODKA's title-oversized-build Lease
+     fallback, which ZeeX's Lease path does not yet exercise, kept for
+     parity), hooked into `record_jobs` right before a top-level build's
+     own passes. `LARP_RT_COMPACT_MOST` bounds candidates per call (64,
+     256 under pressure) and a 64/128 MiB per-frame byte budget (always
+     admitting one oversized candidate). `LARP_RT_COMPACT_SEGREGATE`
+     keeps compacted and ordinary rehydrated leases in separate,
+     busiest-filled-first slabs. Default on only for discrete,
+     non-Blackwell NVIDIA not under Wine; explicit AMD opt-in warns once
+     (RDNA 4 device loss was observed upstream before this gating).
+     **Adapted, not a verbatim port:** VODKA's `CopyAccess`/`Versions`/
+     `Generation` machinery exists because VODKA defers a structure's map
+     write to its *list's submission* (supporting command-list replay and
+     out-of-order submission at that layer); ZeeX instead commits a
+     structure's map entry synchronously, under the map's write lock,
+     in the very same critical section that encodes its native command(s)
+     (true already of ZeeX's existing build/copy paths). That lock is
+     this port's whole safety argument instead: auto-compaction re-samples
+     and re-validates a candidate's generation (a new monotonic
+     `Structure::build` counter, the equivalent of VODKA's
+     `Generation::build`) under the same write-lock acquisition that
+     encodes its compacting copy and swaps the map entry, so a concurrent
+     free, rebuild, title copy or second compaction of the same name
+     either lands first (and this one safely abandons) or lands after (and
+     sees this one's result). `spill_query` (giving an unread clone its own
+     post-build query so it can later auto-compact) was not ported: in
+     ZeeX, `copied()` never produces a Lease-backed structure (only
+     `rehydrated()` does), so a title-initiated clone/compact is
+     categorically ineligible for auto-compaction regardless of its query
+     state, making `spill_query` a no-op here. Pure-function unit tests
+     cover the policy default/env matrix, `rehydrate_flags`, eligibility,
+     age gating, the savings threshold, disjointness, the segregated
+     slab choice, the compaction budget (64/128 MiB + always-one-oversized),
+     and candidate prioritization; `candidates`/`compact_prebuilt`
+     themselves (map/Lease/GPU-command integration) are untested without
+     hardware, same boundary as the rest of this module's device-dependent
+     paths. **Medium-high / medium.**
 
 6. **Paired shadow lanes — `LARP_PAIRED_SHADOWS`**
    - VODKA `larp-shader/src/emit/widen_tests.rs:169`,
